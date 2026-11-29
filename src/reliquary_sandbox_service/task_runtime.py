@@ -93,6 +93,8 @@ import docker
 from docker.errors import APIError, DockerException, ImageNotFound, NotFound
 from docker.utils.socket import STDERR, STDOUT
 
+from reliquary_sandbox_service.settings import approved_episode_images
+
 from .episodes.exec_transport import ExecStream, unix_transport_for
 from .runtime import RuntimeOperationError, RuntimeUnavailable
 
@@ -511,7 +513,7 @@ class TaskBoxRuntime:
     def images_present(self) -> list[str]:
         """Approved images present locally, in their approved order (from the inventory)."""
         inventory = self._image_inventory()
-        return [image for image in self.settings.episode_images if image in inventory]
+        return [image for image in approved_episode_images(self.settings) if image in inventory]
 
     def image_present(self, image: str) -> bool:
         """Whether one approved image is present: a set lookup in the inventory."""
@@ -545,7 +547,8 @@ class TaskBoxRuntime:
         try:
             if self._inventory is not None and self._clock() < self._inventory_due:
                 return self._inventory
-            approved = {_image_key(image): image for image in self.settings.episode_images}
+            approved = {_image_key(image): image
+                        for image in approved_episode_images(self.settings)}
             with self._inventory_state_lock:
                 generation = self._inventory_generation
             try:
@@ -763,8 +766,8 @@ class TaskBoxRuntime:
         return mounts
 
     def create(self, box_id: str, episode_id: str, spec: BoxSpec) -> str:
-        if spec.image not in self.settings.episode_images or any(
-                svc.image not in self.settings.episode_images for svc in spec.services):
+        approved = approved_episode_images(self.settings)
+        if spec.image not in approved or any(svc.image not in approved for svc in spec.services):
             raise ValueError("The task image is not approved")
         hosts: dict[str, str] = {}
         if spec.services:

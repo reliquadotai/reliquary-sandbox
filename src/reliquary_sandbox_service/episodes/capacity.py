@@ -28,6 +28,7 @@ import httpx
 
 from reliquary_sandbox.attest import HEARTBEAT_DOMAIN
 from reliquary_sandbox.observation import MAX_ARGUMENT_BYTES
+from reliquary_sandbox_service.settings import approved_episode_images
 
 from .resources import resources_report
 from .tools import TOOLS_VERSION
@@ -88,7 +89,7 @@ def capacity_report(manager: Any) -> dict[str, Any]:
     pool = getattr(manager, "grading_pool", None)
     if pool is not None:        # absent without a pool: older reports keep their bytes
         document["grading_pool"] = pool.snapshot()
-    pending = sorted(set(settings.episode_images) - set(document["images"]))
+    pending = sorted(set(approved_episode_images(settings)) - set(document["images"]))
     if pending:  # approved images still pulling (or gone): placed later, never refused for good
         document["images_pending"] = pending
     egress = getattr(settings, "episode_egress_envs", None)
