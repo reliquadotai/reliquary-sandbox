@@ -165,6 +165,27 @@ class Settings(BaseSettings):
     episode_docker_pidfile: Path = Path("/var/run/docker.pid")
     episode_fault_settle_s: float = Field(default=1.0, ge=0, le=30)
     episode_runsc_version: str = "release-20260928.0"
+    # Where task boxes run: local Docker + gVisor, or forks of per-image snapshots on
+    # Cathedral confidential rooms (episodes/cathedral_runtime.py).
+    episode_boxes_backend: Literal["docker", "cathedral"] = "docker"
+    cathedral_api_url: str = "https://cathedral.computer"
+    cathedral_key_file: Path | None = None
+    cathedral_template: Literal["sealed-1x2", "sealed-2x4", "sealed-4x8", "sealed-8x16"] = "sealed-2x4"
+    # Static rq-setuid (helpers/rq-setuid.c), installed with the busybox in every snapshot.
+    cathedral_setuid_helper: Path | None = None
+    cathedral_setuid_helper_sha256: str | None = None
+    # Online boxes: "none" refuses them; else the room's egress policy.
+    cathedral_egress: Literal["none", "internet", "allowlist"] = "none"
+    cathedral_egress_allowlist: list[str] = Field(default_factory=list, max_length=32)
+    cathedral_snapshot_ttl_s: int = Field(default=604_800, ge=3600, le=604_800)
+    cathedral_max_snapshots: int = Field(default=90, ge=1, le=1000)
+    cathedral_snapshot_parallel: int = Field(default=4, ge=1, le=32)
+    cathedral_import_timeout_s: float = Field(default=1800, ge=60)
+    cathedral_create_timeout_s: float = Field(default=180, ge=10, le=900)
+    # Booted forks kept ready per served image, and how long one may wait before it is renewed.
+    cathedral_pool_per_image: int = Field(default=0, ge=0, le=64)
+    cathedral_pool_idle_s: float = Field(default=3600, ge=60, le=72_000)
+    cathedral_maintenance_s: float = Field(default=10, ge=1, le=3600)
     # The verifiers bridge's scoring processes (docs/deployment.md, "The scoring users").
     # Slot i runs as uid:gid scoring_uid_base + i; scoring_slots must be at least the
     # number of episodes grading at once (episode_capacity; refused otherwise when a
@@ -307,6 +328,15 @@ class Settings(BaseSettings):
             raise ValueError("episode_helper_busybox must point to an existing static busybox")
         if not re.fullmatch(r"[0-9a-f]{64}", self.episode_helper_busybox_sha256 or ""):
             raise ValueError("episode_helper_busybox_sha256 must pin the busybox (64 hex digits)")
+        if self.episode_boxes_backend == "cathedral":
+            if not self.cathedral_key_file or not self.cathedral_key_file.is_file():
+                raise ValueError("the cathedral backend needs cathedral_key_file")
+            if not self.cathedral_setuid_helper or not self.cathedral_setuid_helper.is_file():
+                raise ValueError("the cathedral backend needs cathedral_setuid_helper")
+            if not re.fullmatch(r"[0-9a-f]{64}", self.cathedral_setuid_helper_sha256 or ""):
+                raise ValueError("cathedral_setuid_helper_sha256 must pin rq-setuid (64 hex digits)")
+            if self.cathedral_egress == "allowlist" and not self.cathedral_egress_allowlist:
+                raise ValueError("cathedral_egress allowlist needs cathedral_egress_allowlist")
         if not all(re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", env) for env in self.episode_envs):
             raise ValueError("episode_envs names must contain letters, numbers, underscores or hyphens")
         if not self.episode_envs or not all(

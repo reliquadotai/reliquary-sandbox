@@ -1,0 +1,325 @@
+"""Cathedral task snapshots and the pool of ready forks.
+
+One snapshot per (approved image, size): the image is imported (Cathedral's prefetch, needed
+for multi-GB images), booted once, given our root-owned helpers under /.reliquary/bin, then
+snapshotted. Every box is a fork of it: a fresh copy of that disk in ~3-12 s. The pool keeps
+forks booted ahead of demand so an open takes one without waiting."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import threading
+import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+from .cathedral_client import CathedralClient, CathedralError
+
+_log = logging.getLogger(__name__)
+
+# (template, vCPUs, memory GiB, $ per hour), from GET /v1/sandboxes/catalog (2026-11-29).
+SIZES = (("sealed-1x2", 1, 2, 0.005), ("sealed-2x4", 2, 4, 0.01),
+         ("sealed-4x8", 4, 8, 0.02), ("sealed-8x16", 8, 16, 0.04))
+HOURLY = {name: rate for name, _, _, rate in SIZES}
+HELPER_DIR = "/.reliquary/bin"
+MAX_LIFETIME_S = 86_400
+REFRESH_FRACTION = 0.2
+"""A snapshot with less than this fraction of its TTL left is rebuilt."""
+
+
+def template_for(nano_cpus: int, memory_bytes: int) -> str:
+    """The smallest size that holds the box's CPUs and memory."""
+    for name, cpus, gib, _ in SIZES:
+        if nano_cpus <= cpus * 1_000_000_000 and memory_bytes <= gib * 1024**3:
+            return name
+    raise ValueError("No Cathedral size holds the box's CPUs and memory")
+
+
+def spend_cap(template: str, lifetime_s: float) -> str:
+    """max_spend_usd: Cathedral requires at least the hourly rate times the lifetime."""
+    return f"{HOURLY[template] * lifetime_s / 3600 * 1.25 + 0.001:.4f}"
+
+
+def _key(image: str, template: str) -> str:
+    return f"{template}|{image}"
+
+
+class SnapshotCatalog:
+    """Ready snapshots by (image, size), persisted so a restart reuses them."""
+
+    def __init__(self, client: CathedralClient, settings: Any, *, namespace: str,
+                 helpers: dict[str, Path], state_path: Path):
+        self.client = client
+        self.settings = settings
+        self.namespace = namespace
+        self.helpers = helpers  # name under HELPER_DIR -> local file
+        self.state_path = state_path
+        self._lock = threading.Lock()
+        self._building: dict[str, threading.Lock] = {}
+        self._failures: dict[str, float] = {}
+        self._entries: dict[str, dict[str, Any]] = self._load()
+
+    # -- state ------------------------------------------------------------------
+
+    def _load(self) -> dict[str, dict[str, Any]]:
+        try:
+            return json.loads(self.state_path.read_text())
+        except (OSError, ValueError):
+            return {}
+
+    def _save(self) -> None:
+        tmp = self.state_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self._entries, indent=1, sort_keys=True))
+        os.replace(tmp, self.state_path)
+
+    def _fresh(self, entry: dict[str, Any] | None) -> bool:
+        if not entry or entry.get("state") != "ready":
+            return False
+        ttl = float(entry.get("ttl_s") or 0)
+        return float(entry.get("expires_at") or 0) - time.time() > ttl * REFRESH_FRACTION
+
+    def ready(self, image: str, template: str) -> dict[str, Any] | None:
+        with self._lock:
+            entry = self._entries.get(_key(image, template))
+            return dict(entry) if self._fresh(entry) else None
+
+    def usable(self, image: str, template: str) -> dict[str, Any] | None:
+        """A snapshot that still forks (unexpired), even when it is due for a rebuild."""
+        with self._lock:
+            entry = self._entries.get(_key(image, template))
+            if entry and entry.get("state") == "ready" and float(entry.get("expires_at") or 0) > time.time() + 60:
+                return dict(entry)
+        return None
+
+    def images_ready(self, template: str) -> set[str]:
+        with self._lock:
+            return {entry["image"] for entry in self._entries.values()
+                    if entry.get("template") == template and entry.get("state") == "ready"
+                    and float(entry.get("expires_at") or 0) > time.time() + 60}
+
+    def count(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+    # -- building ---------------------------------------------------------------
+
+    def ensure(self, image: str, template: str) -> dict[str, Any]:
+        """A fresh snapshot for (image, template), built now if needed (minutes for a new image)."""
+        key = _key(image, template)
+        with self._lock:
+            gate = self._building.setdefault(key, threading.Lock())
+        with gate:
+            found = self.ready(image, template)
+            if found:
+                return found
+            old = self._entries.get(key)
+            entry = self._build(image, template)
+            with self._lock:
+                self._entries[key] = entry
+                self._save()
+            if old and old.get("snapshot_id") and old["snapshot_id"] != entry["snapshot_id"]:
+                self._delete_quietly(old["snapshot_id"])
+            return entry
+
+    def _import(self, image: str) -> str:
+        imported = self.client.import_image(image)
+        image_id = imported.get("image_id")
+        deadline = time.monotonic() + self.settings.cathedral_import_timeout_s
+        while imported.get("state") != "ready":
+            if imported.get("state") in ("failed", "error") or time.monotonic() > deadline:
+                raise CathedralError(None, "import_failed", f"{image}: {imported.get('state')}")
+            time.sleep(3)
+            imported = self.client.get_image(image_id) or {}
+        return image_id
+
+    def _build(self, image: str, template: str) -> dict[str, Any]:
+        started = time.monotonic()
+        image_id = self._import(image)
+        lifetime = 3600
+        room = self.client.create({
+            "template": template, "image_id": image_id, "required_hardware": "amd_sev_snp",
+            "network": "deny_all", "lifetime_seconds": lifetime,
+            "max_spend_usd": spend_cap(template, lifetime),
+            "labels": {"rq-ns": self.namespace, "rq-src": "1"}})
+        sandbox_id = room["id"]
+        try:
+            room = self.client.wait_running(sandbox_id, self.settings.cathedral_create_timeout_s)
+            for name, local in self.helpers.items():
+                self._install(sandbox_id, name, local)
+            ttl = int(self.settings.cathedral_snapshot_ttl_s)
+            snap = self.client.snapshot(sandbox_id, ttl, {"rq-ns": self.namespace})
+            snapshot_id = snap["id"]
+            deadline = time.monotonic() + 600
+            while snap.get("state") == "creating" and time.monotonic() < deadline:
+                time.sleep(1)
+                snap = self.client.get_snapshot(snapshot_id) or {}
+            if snap.get("state") != "ready":
+                self._delete_quietly(snapshot_id)
+                raise CathedralError(None, "snapshot_failed", f"{image}: {snap.get('state')}")
+        finally:
+            try:
+                self.client.delete(sandbox_id)
+            except CathedralError:
+                _log.warning("cathedral: source room %s of %s not deleted", sandbox_id, image)
+        _log.info("cathedral snapshot %s of %s (%s) ready in %.0f s on %s", snapshot_id, image,
+                  template, time.monotonic() - started, room.get("hotel"))
+        return {"image": image, "template": template, "snapshot_id": snapshot_id,
+                "image_id": image_id, "hotel": room.get("hotel"), "state": "ready", "ttl_s": ttl,
+                "expires_at": time.time() + ttl, "built_at": time.time()}
+
+    def _install(self, sandbox_id: str, name: str, local: Path) -> None:
+        data = local.read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        staged = f"/work/.rq-helper-{name}"
+        target = f"{HELPER_DIR}/{name}"
+        self.client.put_file(sandbox_id, staged, data)
+        # The image's own sh: our busybox is not installed yet when the first helper goes in.
+        result = self.client.exec(sandbox_id, {"timeout_seconds": 40, "command": [
+            "sh", "-c", 'mkdir -p "$1" && mv -f "$2" "$3" && chown 0:0 "$3" && chmod 0555 "$3" '
+                        '&& chmod 0755 "$1"', "install", HELPER_DIR, staged, target]})
+        if result.get("exit_code") not in (0, None) or result.get("timed_out"):
+            raise CathedralError(None, "helper_install_failed", str(result.get("stderr"))[:300])
+        check = self.client.exec(sandbox_id, {"timeout_seconds": 40, "command": [
+            f"{HELPER_DIR}/busybox", "sha256sum", target]})
+        if not str(check.get("stdout", "")).startswith(digest):
+            raise CathedralError(None, "helper_install_failed", f"{name}: digest mismatch")
+
+    def _delete_quietly(self, snapshot_id: str) -> None:
+        try:
+            self.client.delete_snapshot(snapshot_id)
+        except CathedralError:
+            _log.warning("cathedral: snapshot %s not deleted", snapshot_id)
+
+    # -- maintenance ------------------------------------------------------------
+
+    def maintain(self, images: list[str], template: str, *, executor: ThreadPoolExecutor) -> None:
+        """Build missing or ageing snapshots of `images` (in order, within the snapshot cap),
+        drop those of images no longer listed. Failed builds back off for 10 minutes."""
+        wanted = list(dict.fromkeys(images))[: self.settings.cathedral_max_snapshots]
+        with self._lock:
+            stale = [key for key, entry in self._entries.items()
+                     if entry.get("template") == template and entry["image"] not in wanted]
+            for key in stale:
+                entry = self._entries.pop(key)
+                self._delete_quietly(entry["snapshot_id"])
+            if stale:
+                self._save()
+        now = time.monotonic()
+        due = [image for image in wanted if not self.ready(image, template)
+               and now - self._failures.get(_key(image, template), -1e9) > 600]
+        futures = {image: executor.submit(self.ensure, image, template) for image in due}
+        for image, future in futures.items():
+            try:
+                future.result()
+            except Exception:
+                self._failures[_key(image, template)] = time.monotonic()
+                _log.warning("cathedral: snapshot of %s failed", image, exc_info=True)
+
+
+class ForkPool:
+    """Booted forks ready to be taken, per (image, size)."""
+
+    def __init__(self, client: CathedralClient, catalog: SnapshotCatalog, settings: Any, *,
+                 namespace: str):
+        self.client = client
+        self.catalog = catalog
+        self.settings = settings
+        self.namespace = namespace
+        self._ready: dict[str, deque[tuple[str, float]]] = {}
+        self._inflight: dict[str, int] = {}
+        self._lock = threading.Lock()
+        self.hits = 0
+        self.misses = 0
+
+    def fork(self, image: str, template: str, *, labels: dict[str, str], lifetime_s: float,
+             timeout_s: float | None = None) -> str:
+        """A running fork of the image's snapshot (raises CathedralError)."""
+        snap = self.catalog.usable(image, template)
+        if snap is None:
+            raise CathedralError(None, "no_snapshot", f"{image} has no ready snapshot")
+        lifetime = int(min(MAX_LIFETIME_S, max(600, lifetime_s)))
+        room = self.client.create({
+            "snapshot_id": snap["snapshot_id"], "required_hardware": "amd_sev_snp",
+            "network": "deny_all", "lifetime_seconds": lifetime,
+            "max_spend_usd": spend_cap(template, lifetime), "labels": labels})
+        sandbox_id = room["id"]
+        try:
+            self.client.wait_running(sandbox_id, timeout_s or self.settings.cathedral_create_timeout_s)
+        except Exception:
+            try:
+                self.client.delete(sandbox_id)
+            except CathedralError:
+                pass
+            raise
+        return sandbox_id
+
+    def take(self, image: str, template: str) -> str | None:
+        key = _key(image, template)
+        with self._lock:
+            queue = self._ready.get(key)
+            if queue:
+                self.hits += 1
+                return queue.popleft()[0]
+            self.misses += 1
+        return None
+
+    def size(self) -> int:
+        with self._lock:
+            return sum(len(queue) for queue in self._ready.values())
+
+    def refill(self, images: list[str], template: str, *, executor: ThreadPoolExecutor) -> None:
+        """Top every ready image up to `cathedral_pool_per_image` booted forks; delete forks
+        idle past `cathedral_pool_idle_s` (they are rebuilt fresh)."""
+        target = int(self.settings.cathedral_pool_per_image)
+        idle = float(self.settings.cathedral_pool_idle_s)
+        now = time.monotonic()
+        expired: list[str] = []
+        with self._lock:
+            for queue in self._ready.values():
+                while queue and now - queue[0][1] > idle:
+                    expired.append(queue.popleft()[0])
+        for sandbox_id in expired:
+            executor.submit(self._delete, sandbox_id)
+        if target <= 0:
+            return
+        for image in images:
+            if self.catalog.usable(image, template) is None:
+                continue
+            key = _key(image, template)
+            with self._lock:
+                need = target - len(self._ready.get(key, ())) - self._inflight.get(key, 0)
+                if need > 0:
+                    self._inflight[key] = self._inflight.get(key, 0) + need
+            for _ in range(max(0, need)):
+                executor.submit(self._add, image, template, key)
+
+    def _add(self, image: str, template: str, key: str) -> None:
+        try:
+            sandbox_id = self.fork(image, template, lifetime_s=MAX_LIFETIME_S,
+                                   labels={"rq-ns": self.namespace, "rq-pool": "1"})
+        except Exception:
+            _log.warning("cathedral: pool fork of %s failed", image, exc_info=True)
+            return
+        finally:
+            with self._lock:
+                self._inflight[key] = max(0, self._inflight.get(key, 0) - 1)
+        with self._lock:
+            self._ready.setdefault(key, deque()).append((sandbox_id, time.monotonic()))
+
+    def _delete(self, sandbox_id: str) -> None:
+        try:
+            self.client.delete(sandbox_id)
+        except CathedralError:
+            _log.warning("cathedral: pooled room %s not deleted", sandbox_id)
+
+    def drain(self) -> None:
+        with self._lock:
+            rooms = [sid for queue in self._ready.values() for sid, _ in queue]
+            self._ready.clear()
+        for sandbox_id in rooms:
+            self._delete(sandbox_id)
