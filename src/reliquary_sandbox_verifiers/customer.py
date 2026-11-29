@@ -1,6 +1,6 @@
 """Serve a customer's agentic environment: its code runs only in the task's own boxes.
 
-One `episode_envs` entry serves every customer version:
+One `episode_envs` entry serves every customer version (a Harbor version's tasks: `customer_harbor`):
 
     RELIQUARY_SANDBOX_EPISODE_ENVS='{"customer": "reliquary_sandbox_verifiers.customer:sandbox_task"}'
     RELIQUARY_SANDBOX_EPISODE_CUSTOMER_DIR=/var/lib/reliquary-sandbox/customer-envs
@@ -253,4 +253,8 @@ def sandbox_task(split: str, index: int) -> SandboxTask:
         raise TaskDeclarationError(str(exc)) from None
     if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(tasks):
         raise TaskDeclarationError(f"customer version {split} serves no task {index}")
+    if image is None:  # a Harbor version: each task names its image and grades with its own tests
+        from .customer_harbor import task_from_harbor
+
+        return task_from_harbor(tasks[index])
     return task_from_declaration(tasks[index], image=image)

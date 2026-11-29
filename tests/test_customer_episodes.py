@@ -204,5 +204,4 @@ def test_a_version_that_is_not_ours_or_not_qualified_is_refused(tmp_path, record
     versions = CustomerVersions(tmp_path)
     with pytest.raises(CustomerVersionError, match=message):
         versions.load(VERSION)
-    assert versions.images() == ([] if "image_digest" in record or "status" in record or "kind" in record
-                                 else [IMAGE])
+    assert versions.images() == []  # only a version the machine can serve has its image approved
