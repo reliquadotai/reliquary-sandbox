@@ -17,6 +17,10 @@ import time
 from pathlib import Path
 
 CUSTOMER_IMAGE_PREFIX = "registry.reliqua.ai/customer-envs/"
+# A Harbor version (record `format: "harbor"`) names one image per task: the task's own environment, mirrored or
+# built into our registry under this prefix. Its record names none.
+HARBOR_IMAGE_PREFIX = "registry.reliqua.ai/harbor/"
+_DIGEST = re.compile(r"[^@\s]+@sha256:[0-9a-f]{64}")
 VERSION = re.compile(r"(?P<account>[A-Za-z0-9][A-Za-z0-9_-]{0,127})/(?P<name>[a-z0-9][a-z0-9-]{0,62})"
                      r"@(?P<sha256>[0-9a-f]{64})")
 MAX_TASKS_BYTES = 256 * 1024 * 1024
@@ -43,15 +47,26 @@ class CustomerVersions:
         return self.root / match["account"] / match["name"] / match["sha256"]
 
     @staticmethod
-    def _image(record: dict) -> str:
+    def _image(record: dict) -> str | None:
+        """The version's image, None for a Harbor version (each task names its own)."""
+        if record.get("format") == "harbor":
+            return None
         image = record.get("image_digest")
         if (not isinstance(image, str) or not image.startswith(CUSTOMER_IMAGE_PREFIX)
-                or not re.fullmatch(r"[^@\s]+@sha256:[0-9a-f]{64}", image)):
+                or not _DIGEST.fullmatch(image)):
             raise CustomerVersionError("the version's image is not one of our customer images")
         return image
 
-    def load(self, version: str) -> tuple[str, list[dict]]:
-        """The version's image and its declarations; a session's task index is a position in this list."""
+    @staticmethod
+    def task_image(declared: dict) -> str:
+        image = declared.get("image") if isinstance(declared, dict) else None
+        if not isinstance(image, str) or not image.startswith(HARBOR_IMAGE_PREFIX) or not _DIGEST.fullmatch(image):
+            raise CustomerVersionError("a Harbor task's image is not one of our mirrored task images")
+        return image
+
+    def load(self, version: str) -> tuple[str | None, list[dict]]:
+        """The version's image (None for a Harbor version) and its declarations; a session's task index is a
+        position in this list."""
         with self._lock:
             if version in self._loaded:
                 return self._loaded[version]
@@ -70,6 +85,9 @@ class CustomerVersions:
             raise CustomerVersionError(f"customer version {version}: tasks.jsonl is not the qualified one")
         image = self._image(record)
         tasks = [json.loads(line) for line in body.splitlines() if line.strip()]
+        if image is None:
+            for declared in tasks:
+                self.task_image(declared)
         with self._lock:
             self._loaded[version] = (image, tasks)
         return image, tasks
@@ -80,8 +98,11 @@ class CustomerVersions:
         for record_path in sorted(self.root.glob("*/*/*/record.json")):
             try:
                 record = json.loads(record_path.read_bytes())
-                if record.get("status") == "qualified" and record.get("kind") == "agentic":
-                    found.add(self._image(record))
+                if record.get("status") != "qualified" or record.get("kind") != "agentic":
+                    continue
+                version = f"{record.get('account')}/{record.get('name')}@{record.get('sha256')}"
+                image, tasks = self.load(version)
+                found.update([image] if image else (self.task_image(t) for t in tasks))
             except (OSError, ValueError, CustomerVersionError):
                 continue
         return sorted(found)
@@ -107,4 +128,4 @@ def approved_images(root: str | os.PathLike | None, *, clock=time.monotonic) -> 
     return list(images)
 
 
-__all__ = ["CUSTOMER_IMAGE_PREFIX", "CustomerVersionError", "CustomerVersions", "VERSION", "approved_images"]
+__all__ = ["CUSTOMER_IMAGE_PREFIX", "HARBOR_IMAGE_PREFIX", "CustomerVersionError", "CustomerVersions", "VERSION", "approved_images"]

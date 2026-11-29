@@ -1,0 +1,200 @@
+"""A Harbor task of a customer version, served from its frozen declaration: tests staged in a pristine box
+before the agent's state, test.sh run there, the reward read as verifiers' HarborTask reads it (FakeBoxes)."""
+
+import base64
+import gzip
+import hashlib
+import io
+import json
+import posixpath
+import tarfile
+from types import SimpleNamespace
+
+import pytest
+
+pytest.importorskip("verifiers.v1")
+
+from fake_boxes import FakeBoxes  # noqa: E402
+
+from reliquary_sandbox.customer_versions import CustomerVersionError, CustomerVersions  # noqa: E402
+from reliquary_sandbox_service.episodes.grader import Grader, run_step  # noqa: E402
+from reliquary_sandbox_service.episodes.testing import ExecResult  # noqa: E402
+from reliquary_sandbox_service.task_runtime import BoxSpec  # noqa: E402
+from reliquary_sandbox_verifiers import customer  # noqa: E402
+from reliquary_sandbox_verifiers.customer_harbor import STAGE_TESTS, reward_of, task_from_harbor  # noqa: E402
+from reliquary_sandbox_verifiers.declaration import TaskDeclarationError  # noqa: E402
+
+IMAGE = "registry.reliqua.ai/harbor/tb3/fix-bug@sha256:" + "c" * 64
+SETTINGS = SimpleNamespace(episode_grader_output_bytes=1 << 20, episode_grading_attempts=2)
+G0 = Grader.pristine_box_id("s-1", 0)
+
+
+def tests_tgz():
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w") as tar:
+        body = b"#!/bin/bash\ngrep -q fixed /app/out/state && echo 1 > /logs/verifier/reward.txt\n"
+        info = tarfile.TarInfo("test.sh")
+        info.size = len(body)
+        tar.addfile(info, io.BytesIO(body))
+    return gzip.compress(raw.getvalue(), mtime=0)
+
+
+def declared(**fields):
+    body = {"format": "harbor", "key": "fix-bug", "index": 0, "name": "fix-bug",
+            "messages": [{"role": "user", "content": "Fix the bug in /app."}], "image": IMAGE, "workdir": "/app",
+            "resources": {"cpu": 1.0, "memory": 2.0, "gpu": None, "disk": None},
+            "timeout": {"setup": None, "agent": 900.0, "finalize": None, "scoring": 300.0},
+            "artifacts": [{"source": "/app/out", "exclude": [], "required": True}], "env": {"LANG": "C"},
+            "verifier_env": {"MODE": "strict"}, "collect": [],
+            "tests_tgz_b64": base64.b64encode(tests_tgz()).decode(), "content_sha256": "d" * 64}
+    body.update(fields)
+    return body
+
+
+class HarborBoxes(FakeBoxes):
+    """The task image: `sh -c STAGE_TESTS` unpacks the tests, `bash /tests/test.sh` writes the reward."""
+
+    def __init__(self, images, *, reward=None, collect_exit=0):
+        super().__init__(images)
+        self.reward, self.collect_exit, self.ran = reward, collect_exit, []
+
+    def exec(self, box_id, argv, **kwargs):
+        files = self._box(box_id)["files"]
+        if argv[:2] == ["sh", "-c"] and argv[2] == STAGE_TESTS:
+            self.ran.append((box_id, "stage"))
+            assert "/tmp/reliquary-tests.tgz" in files and not any(p.startswith("/app/") for p in files)
+            files.pop("/logs/verifier/reward.txt", None)
+            files["/tests/test.sh"] = b"staged"
+            return ExecResult(b"", b"", 0, False, False)
+        if argv[:2] == ["sh", "-c"]:
+            self.ran.append((box_id, "collect:" + argv[2]))
+            return ExecResult(b"", b"", self.collect_exit, False, False)
+        if argv == ["bash", "/tests/test.sh"]:
+            self.ran.append((box_id, "test", dict(kwargs.get("env") or {})))
+            if self.reward is not None:
+                path, body = self.reward
+                self.make_dirs(box_id, posixpath.dirname(path))
+                files[path] = body
+            elif files.get("/app/out/state") == b"fixed\n":
+                self.make_dirs(box_id, "/logs/verifier")
+                files["/logs/verifier/reward.txt"] = b"1\n"
+            return ExecResult(b"", b"", 0, False, False)
+        return super().exec(box_id, argv, **kwargs)
+
+
+class Episode:
+    def __init__(self, decl=None, **behaviour):
+        self.task = task_from_harbor(decl or declared())
+        self.spec = BoxSpec(image=self.task.image, workdir=self.task.workdir, env=dict(self.task.env), user=None,
+                            memory_bytes=1, nano_cpus=1, pids=16, disk_bytes=1, lifetime_s=60)
+        self.boxes = HarborBoxes([IMAGE], **behaviour)
+        self.boxes.create("s-1", "s-1", self.spec)
+        self.grader = Grader(SETTINGS, self.boxes)
+        runtime = self.grader.runtime("s-1", self.task, self.task.prepare_timeout_s)
+        self.opened = run_step(lambda: self.task.prepare(runtime), 10)
+
+    def agent_writes(self, path, data):
+        self.boxes.make_dirs("s-1", posixpath.dirname(path))
+        self.boxes.write_file("s-1", path, data)
+
+    def grade(self):
+        return self.grader.grade("s-1", "s-1", self.task, self.spec, env="customer")
+
+
+def test_the_declaration_is_the_tasks_own_image_and_limits():
+    episode = Episode()
+    assert json.loads(episode.opened) == {"harbor": "d" * 64}
+    task = episode.task
+    assert (task.image, task.workdir, task.env, task.content_sha256) == (IMAGE, "/app", {"LANG": "C"}, "d" * 64)
+    assert task.grading_timeout_s == 300.0 and task.limits.wall_s == 900
+
+
+def test_the_fix_grades_one_and_the_tests_are_staged_before_the_agents_state():
+    episode = Episode()
+    episode.agent_writes("/app/out/state", b"fixed\n")
+    outcome = episode.grade()
+    assert (outcome.status, outcome.reward) == ("graded", 1.0), outcome
+    steps = [r for r in episode.boxes.ran if r[0] == G0]
+    assert [s[1] for s in steps] == ["stage", "test"] and steps[1][2]["MODE"] == "strict"
+
+
+def test_no_fix_grades_zero_and_a_reward_the_agent_planted_never_counts():
+    episode = Episode()
+    episode.agent_writes("/app/out/state", b"broken\n")
+    episode.agent_writes("/logs/verifier/reward.txt", b"1\n")  # in the agent's box: never in the grading box
+    assert episode.grade().reward == 0.0
+
+
+@pytest.mark.parametrize("reward, expected, fact", [
+    (("/logs/verifier/reward.json", b'{"reward": 0.5, "tests_passed": 3}'), 0.5, "metrics"),
+    (("/logs/verifier/reward.json", b"0.25"), 0.25, None),
+    (("/logs/verifier/reward.json", b'{"a": 0.5, "b": 0.75}'), 0.0, "reward_out_of_range"),
+    (("/logs/verifier/reward.txt", b"2\n"), 0.0, "reward_out_of_range"),
+    (("/logs/verifier/reward.txt", b"nan"), 0.0, "reward_out_of_range"),
+    (("/logs/verifier/other.txt", b"1"), 0.0, "no_reward"),
+])
+def test_the_reward_is_read_as_verifiers_reads_it(reward, expected, fact):
+    episode = Episode(reward=reward)
+    episode.agent_writes("/app/out/state", b"x\n")
+    outcome = episode.grade()
+    assert (outcome.status, outcome.reward) == ("graded", expected), outcome
+    if fact:
+        assert fact in outcome.facts
+
+
+def test_a_collect_command_that_fails_grades_zero():
+    episode = Episode(decl=declared(collect=["cp /app/log /app/out/log"]), collect_exit=1)
+    episode.agent_writes("/app/out/state", b"fixed\n")
+    outcome = episode.grade()
+    assert (outcome.status, outcome.reward) == ("graded", 0.0), outcome
+
+
+@pytest.mark.parametrize("change, message", [
+    ({"image": "docker.io/x/y@sha256:" + "c" * 64}, "mirrored task images"),
+    ({"image": "registry.reliqua.ai/harbor/x:latest"}, "mirrored task images"),
+    ({"tests_tgz_b64": "not base64!"}, "base64"),
+    ({"tests_tgz_b64": base64.b64encode(b"plain").decode()}, "gzipped tar"),
+    ({"verifier_env": {"KEY": "${OPENAI_API_KEY}"}}, "template"),
+    ({"artifacts": [{"source": "/logs/verifier", "exclude": [], "required": True}]}, "/tests or /logs"),
+    ({"artifacts": [{"source": "/tests/data", "exclude": [], "required": True}]}, "/tests or /logs"),
+    ({"artifacts": [{"source": "/logs", "exclude": [], "required": False}]}, "/tests or /logs"),
+    ({"collect": ["ok", 3]}, "collect"),
+])
+def test_a_declaration_that_cannot_be_served_is_refused(change, message):
+    with pytest.raises(TaskDeclarationError, match=message):
+        task_from_harbor(declared(**change))
+
+
+def test_reward_files_are_parsed_strictly():
+    assert reward_of(b"1", None).reward == 1.0
+    assert reward_of(b"{not json", b"0.5").reward == 0.5
+    assert reward_of(None, b"").reward == 0.0
+    assert "reward_unreadable" in reward_of(None, b"\xff").facts
+
+
+def write_version(root, tasks, sha="a" * 64, **record):
+    folder = root / "acct" / "tb3" / sha
+    folder.mkdir(parents=True)
+    body = b"".join(json.dumps(t, sort_keys=True).encode() + b"\n" for t in tasks)
+    (folder / "tasks.jsonl").write_bytes(body)
+    base = {"account": "acct", "name": "tb3", "sha256": sha, "status": "qualified", "kind": "agentic",
+            "format": "harbor", "prompt_set": {"count": len(tasks), "sha256": hashlib.sha256(body).hexdigest()}}
+    (folder / "record.json").write_text(json.dumps({**base, **record}))
+
+
+def test_a_harbor_version_serves_each_task_in_its_own_image(tmp_path, monkeypatch):
+    other = IMAGE.replace("c" * 64, "e" * 64)
+    write_version(tmp_path, [declared(), declared(key="b", index=1, image=other)])
+    monkeypatch.setenv("RELIQUARY_SANDBOX_EPISODE_CUSTOMER_DIR", str(tmp_path))
+    split = "acct/tb3@" + "a" * 64
+    assert customer.sandbox_task(split, 0).image == IMAGE
+    assert customer.sandbox_task(split, 1).image == other
+    assert CustomerVersions(tmp_path).images() == sorted([IMAGE, other])
+
+
+def test_a_harbor_version_with_a_task_outside_our_registry_is_refused(tmp_path):
+    write_version(tmp_path, [declared(image="docker.io/x/y@sha256:" + "c" * 64)])
+    versions = CustomerVersions(tmp_path)
+    with pytest.raises(CustomerVersionError, match="mirrored task images"):
+        versions.load("acct/tb3@" + "a" * 64)
+    assert versions.images() == []

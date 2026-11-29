@@ -346,6 +346,13 @@ RELIQUARY_SANDBOX_EPISODE_CUSTOMER_DIR=/var/lib/reliquary-sandbox/customer-envs
   failure contract is the bridge's (`reliquary_sandbox_verifiers.customer`): a runner the agent's box broke at
   finalize, or a score that did not run once the agent's state is restored, grades 0, never a void.
 
+- **Harbor versions.** A version whose record says `format: "harbor"` names one image per task (its own
+  environment, mirrored or built under `registry.reliqua.ai/harbor/`, pinned by digest) and carries each task's
+  `tests/` in its declaration (`reliquary_sandbox_verifiers.customer_harbor`). Grading stages those tests in a
+  pristine box of the task's image before the agent's state is restored, runs `bash /tests/test.sh` and reads
+  `/logs/verifier/reward.json` or `reward.txt`, as verifiers' Harbor taskset does. Only the image's own `sh`,
+  `tar` and `bash` run there; every image of a version's tasks is approved.
+
 ## Episode hosts: runtime start failures
 
 Under runsc, a loaded host sometimes fails to start a command in a box that is otherwise healthy. Docker reports it as an exec that exits with a code of 126 (Docker 23 and older) or 128 (measured live on Docker 29, where the exec record shows `"Pid":0`: no process was ever started), with exactly this text and nothing else on the stream:
