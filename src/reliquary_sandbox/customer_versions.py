@@ -1,0 +1,110 @@
+"""The customer env versions a gateway serves: the frozen files of each, written by the subnet's qualification.
+
+`<root>/<account>/<name>/<sha256>/record.json` (the version's record: status, kind, `image_digest`, `prompt_set`
+with the sha256 of `tasks.jsonl`) and `tasks.jsonl` (one task declaration per line). Standard library only: the
+service approves the versions' images (`approved_images`) without the verifiers extra; the serving entry is
+`reliquary_sandbox_verifiers.customer`.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import threading
+import time
+from pathlib import Path
+
+CUSTOMER_IMAGE_PREFIX = "registry.reliqua.ai/customer-envs/"
+VERSION = re.compile(r"(?P<account>[A-Za-z0-9][A-Za-z0-9_-]{0,127})/(?P<name>[a-z0-9][a-z0-9-]{0,62})"
+                     r"@(?P<sha256>[0-9a-f]{64})")
+MAX_TASKS_BYTES = 256 * 1024 * 1024
+IMAGES_TTL_S = 60.0
+
+
+class CustomerVersionError(ValueError):
+    """The version is not served here (absent, not qualified, not ours, altered)."""
+
+
+class CustomerVersions:
+    """The frozen versions under `root` (`<account>/<name>/<sha256>/{record.json,tasks.jsonl}`), each read once
+    and checked: its image under `CUSTOMER_IMAGE_PREFIX`, `tasks.jsonl` matching the record's sha256."""
+
+    def __init__(self, root: str | os.PathLike) -> None:
+        self.root = Path(root)
+        self._lock = threading.Lock()
+        self._loaded: dict[str, tuple[str, list[dict]]] = {}
+
+    def _dir(self, version: str) -> Path:
+        match = VERSION.fullmatch(version)
+        if match is None:
+            raise CustomerVersionError("a customer split is <account>/<name>@<sha256>")
+        return self.root / match["account"] / match["name"] / match["sha256"]
+
+    @staticmethod
+    def _image(record: dict) -> str:
+        image = record.get("image_digest")
+        if (not isinstance(image, str) or not image.startswith(CUSTOMER_IMAGE_PREFIX)
+                or not re.fullmatch(r"[^@\s]+@sha256:[0-9a-f]{64}", image)):
+            raise CustomerVersionError("the version's image is not one of our customer images")
+        return image
+
+    def load(self, version: str) -> tuple[str, list[dict]]:
+        """The version's image and its declarations; a session's task index is a position in this list."""
+        with self._lock:
+            if version in self._loaded:
+                return self._loaded[version]
+        folder = self._dir(version)
+        try:
+            record = json.loads((folder / "record.json").read_bytes())
+            body = (folder / "tasks.jsonl").read_bytes()
+        except (OSError, ValueError) as exc:
+            raise CustomerVersionError(f"customer version {version} is not on this machine: {exc}") from None
+        if record.get("status") != "qualified" or record.get("kind") != "agentic":
+            raise CustomerVersionError(f"customer version {version} is not a qualified agentic version")
+        if f"{record.get('account')}/{record.get('name')}@{record.get('sha256')}" != version:
+            raise CustomerVersionError(f"the record under {version} is another version's")
+        if len(body) > MAX_TASKS_BYTES or hashlib.sha256(body).hexdigest() != (record.get("prompt_set") or {}).get(
+                "sha256"):
+            raise CustomerVersionError(f"customer version {version}: tasks.jsonl is not the qualified one")
+        image = self._image(record)
+        tasks = [json.loads(line) for line in body.splitlines() if line.strip()]
+        with self._lock:
+            self._loaded[version] = (image, tasks)
+        return image, tasks
+
+    def images(self) -> list[str]:
+        """The images of every qualified agentic version here (what the machine approves and pulls)."""
+        found = set()
+        for record_path in sorted(self.root.glob("*/*/*/record.json")):
+            try:
+                record = json.loads(record_path.read_bytes())
+                if record.get("status") == "qualified" and record.get("kind") == "agentic":
+                    found.add(self._image(record))
+            except (OSError, ValueError, CustomerVersionError):
+                continue
+        return sorted(found)
+
+
+_IMAGES: dict[str, tuple[float, list[str]]] = {}
+_IMAGES_LOCK = threading.Lock()
+
+
+def approved_images(root: str | os.PathLike | None, *, clock=time.monotonic) -> list[str]:
+    """The images of the qualified agentic versions under `root` (none without one), listed at most every
+    `IMAGES_TTL_S`."""
+    if not root:
+        return []
+    key = str(root)
+    with _IMAGES_LOCK:
+        cached = _IMAGES.get(key)
+        if cached is not None and clock() - cached[0] < IMAGES_TTL_S:
+            return list(cached[1])
+    images = CustomerVersions(root).images()
+    with _IMAGES_LOCK:
+        _IMAGES[key] = (clock(), images)
+    return list(images)
+
+
+__all__ = ["CUSTOMER_IMAGE_PREFIX", "CustomerVersionError", "CustomerVersions", "VERSION", "approved_images"]

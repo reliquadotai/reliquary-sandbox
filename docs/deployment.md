@@ -318,6 +318,34 @@ How `reliquary-swe` and `reliquary-terminal` are served: as `verifiers:` entries
   - **Residual.** The audit hook covers the usual ways a parser turns data into code, not a deserializer that calls arbitrary callables with arguments it builds. PyYAML's unsafe loaders are the main example: `python/object/apply` can reach `os.write` on the scoring process's pipe, which no audit event covers. Code that gets that far can still forge its result, which is the scoring process's word. The conformance suite therefore fails an env whose package imports `math_verify`, `sympy`, `latex2sympy2`, `pickle` (or `dill`, `cloudpickle`, `shelve`, `marshal`) or uses an unsafe PyYAML loader (`yaml.load`, `full_load`, `unsafe_load`, `Loader`, ...; `safe_load` is fine). The report lists them in `unsafe_imports`, and each is a suite problem marked `requires review`. The check is static: it reads every import statement in the package's own source files, including lazy ones inside functions, but not imports built at run time or made by a dependency. What is enforced whatever runs: isolation (no secret, no root, no network, no other episode), and no exit code voids an episode once the scoring process is ready.
 - **Terminal (tmax) grading** runs the task's test as an unprivileged uid inside the grading box and writes the verdict as root after killing every process of that uid (reliquary-environments `docs/env-norm.md`). What remains is code the test starts tampering with the test process of its own uid where the kernel allows it.
 
+## Episode hosts: customer env versions
+
+A customer's agentic environment (Catalyst `docs/design/2026-11-29-agentic-customer-envs.md`) is served by one
+generic entry, never by importing the customer's package:
+
+```sh
+RELIQUARY_SANDBOX_EPISODE_ENVS='{"customer": "reliquary_sandbox_verifiers.customer:sandbox_task"}'
+RELIQUARY_SANDBOX_EPISODE_CUSTOMER_DIR=/var/lib/reliquary-sandbox/customer-envs
+```
+
+- **What a session names.** The env `customer`, the split `<account>/<name>@<sha256>` (the version) and the task's
+  position in the version's `tasks.jsonl`. The env's identity (`env_package`) is this distribution's: one
+  reviewed value covers every customer version; the version is bound by the token's image claim and the task's
+  `content_sha256`.
+- **The frozen files.** `<dir>/<account>/<name>/<sha256>/record.json` and `tasks.jsonl`, copied from the subnet
+  bucket's `reliquary/customer-envs/` (read-only). A version is served only when its record is `qualified`,
+  `agentic`, names itself, pins its image under `registry.reliqua.ai/customer-envs/` and carries the sha256 of
+  `tasks.jsonl` (`reliquary_sandbox.customer_versions`).
+- **Images.** The images of the qualified versions under the directory are approved with `EPISODE_IMAGES` (listed
+  at most every minute, `Settings.approved_episode_images`). The gateway still never pulls: the sync that copies a
+  version's files pulls its image by digest first, so a version is reported in the capacity (and gets sessions)
+  only once its image is present.
+- **What runs where.** Every hook is `python -I -m reliquary.customer_env.episode <hook> <key>` run in the task's
+  box of the customer's image (setup and finalize in the agent's box, grading setup and score in a pristine one).
+  Nothing of the customer runs in the controller or its scoring processes: the entry needs no scoring slot. The
+  failure contract is the bridge's (`reliquary_sandbox_verifiers.customer`): a runner the agent's box broke at
+  finalize, or a score that did not run once the agent's state is restored, grades 0, never a void.
+
 ## Episode hosts: runtime start failures
 
 Under runsc, a loaded host sometimes fails to start a command in a box that is otherwise healthy. Docker reports it as an exec that exits with a code of 126 (Docker 23 and older) or 128 (measured live on Docker 29, where the exec record shows `"Pid":0`: no process was ever started), with exactly this text and nothing else on the stream:

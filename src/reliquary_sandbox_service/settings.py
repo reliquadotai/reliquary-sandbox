@@ -106,6 +106,9 @@ class Settings(BaseSettings):
     machine_key_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_.-]{1,64}$")
     validator_public_keys: dict[str, str] = Field(default_factory=dict)
     episode_images: list[str] = Field(default_factory=list)
+    # Customer env versions served by `reliquary_sandbox_verifiers.customer:sandbox_task`: their frozen files
+    # (reliquary_sandbox.customer_versions); the images of the qualified ones are approved with episode_images.
+    episode_customer_dir: Path | None = None
     episode_envs: dict[str, str] = Field(default_factory=dict)
     # Per verifiers env (`verifiers:` entries only): VerifiersEnvOptions as JSON.
     episode_env_options: dict[str, dict[str, Any]] = Field(default_factory=dict)
@@ -323,3 +326,13 @@ class Settings(BaseSettings):
                              f"episode_capacity ({self.episode_capacity}): every episode may "
                              "grade at once, each in a scoring process of its own slot")
         return self
+
+
+def approved_episode_images(settings: Any) -> list[str]:
+    """`settings.episode_images`, then the images of the qualified customer versions under
+    `settings.episode_customer_dir` (re-listed at most every minute)."""
+    from reliquary_sandbox.customer_versions import approved_images
+
+    images = list(settings.episode_images)
+    listed = approved_images(getattr(settings, "episode_customer_dir", None))
+    return [*images, *(image for image in listed if image not in images)]

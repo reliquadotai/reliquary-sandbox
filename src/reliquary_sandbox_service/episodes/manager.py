@@ -55,6 +55,7 @@ from reliquary_sandbox.attest import (
 from reliquary_sandbox.attest.records import STATUS_BOX_FAILED
 from reliquary_sandbox.episode_task import SandboxTask
 from reliquary_sandbox.observation import MAX_ARGUMENT_BYTES
+from reliquary_sandbox_service.settings import approved_episode_images
 
 from ..settings import egress_env, transcript_reserve_bytes
 from ..task_runtime import BoxFault, BoxSpec, InfraFault
@@ -452,8 +453,8 @@ class EpisodeManager:
         if task.image != claims.image:
             raise self._refuse_signed(claims, digest, token, 422,
                                       "the token's image is not this task's image", "task_refused")
-        if task.image not in self.settings.episode_images or any(
-                svc.image not in self.settings.episode_images for svc in task.services):
+        approved = approved_episode_images(self.settings)
+        if task.image not in approved or any(svc.image not in approved for svc in task.services):
             raise self._refuse_signed(claims, digest, token, 422, "image not approved on this machine",
                                       "task_refused")
         if (task.network is not None
