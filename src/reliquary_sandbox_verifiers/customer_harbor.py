@@ -64,15 +64,19 @@ from .declaration import (
     task_limits,
 )
 
-__all__ = ["MAX_TESTS_BYTES", "REWARD_JSON", "REWARD_TXT", "task_from_harbor"]
+__all__ = ["MAX_TESTS_BYTES", "RESTAGE_TESTS", "REWARD_JSON", "REWARD_TXT", "STAGE_TESTS", "task_from_harbor"]
 
 REWARD_JSON = "/logs/verifier/reward.json"
 REWARD_TXT = "/logs/verifier/reward.txt"
 MAX_TESTS_BYTES = 16 * 1024 * 1024
 MAX_REWARD_BYTES = 64 * 1024
-STAGE_TESTS = ("rm -rf /tests && rm -f /logs/verifier/reward.json /logs/verifier/reward.txt && "
+STAGE_TESTS = ("rm -f /logs/verifier/reward.json /logs/verifier/reward.txt && "
                "mkdir -p /logs/verifier /tests && tar -xzf /tmp/reliquary-tests.tgz -C /tests && "
                "rm -f /tmp/reliquary-tests.tgz")
+"""The tests over the pristine box's own ``/tests``, as Harbor uploads them: a verifier image may bake data there
+(Terminal-Bench Science's verifiers download their inputs into ``/tests/assets`` at build)."""
+RESTAGE_TESTS = "rm -rf /tests && " + STAGE_TESTS
+"""After a shared task's state is applied: ``/tests`` from the declaration alone, whatever the state carried."""
 _RESERVED = ("/tests", "/logs/verifier")
 
 SHARED_DIR = "/var/lib/reliquary-harbor"
@@ -274,7 +278,9 @@ def task_from_harbor(declared: dict, *, defaults: BridgeDefaults = BridgeDefault
     limits = task_limits(data, defaults)
     scoring_s = grading_timeout_s(data, defaults)
     setup_s = prepare_timeout_s(data, defaults)
-    max_artifact_bytes = (SHARED_MAX_STATE_BYTES + 32 * 1024**2) if shared else defaults.max_artifact_bytes
+    # A shared task's whole filesystem, or a separate task's collected artifacts (a built firmware, a model):
+    # the same cap for both.
+    max_artifact_bytes = SHARED_MAX_STATE_BYTES + 32 * 1024**2
     max_state_bytes = max_artifact_bytes + 64 * 1024 + 64
 
     async def prepare(runtime: Any) -> str:
@@ -336,7 +342,7 @@ def task_from_harbor(declared: dict, *, defaults: BridgeDefaults = BridgeDefault
             if applied.exit_code:
                 return GradeResult(0.0, {"state_unappliable": applied.exit_code})
             await runtime.write("/tmp/reliquary-tests.tgz", tests)
-            again = await runtime.run(["sh", "-c", STAGE_TESTS], {})  # nothing the state carried is a verdict
+            again = await runtime.run(["sh", "-c", RESTAGE_TESTS], {})  # nothing the state carried is a verdict
             if again.exit_code:
                 return GradeResult(0.0, {"tests_unstageable": again.exit_code})
         await runtime.prepare_execution([])

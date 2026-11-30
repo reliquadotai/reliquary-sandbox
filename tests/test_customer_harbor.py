@@ -23,6 +23,7 @@ from reliquary_sandbox_service.episodes.testing import ExecResult  # noqa: E402
 from reliquary_sandbox_service.task_runtime import BoxSpec  # noqa: E402
 from reliquary_sandbox_verifiers import customer  # noqa: E402
 from reliquary_sandbox_verifiers.customer_harbor import (  # noqa: E402
+    RESTAGE_TESTS,
     SHARED_APPLY_SCRIPT,
     SHARED_CAPTURE_SCRIPT,
     SHARED_MARK_SCRIPT,
@@ -119,7 +120,8 @@ class SharedBoxes(HarborBoxes):
             self.ran.append((box_id, "pristine"))
             assert SHARED_STATE not in files
             return ExecResult(b"", b"", 0, False, False)
-        if script == STAGE_TESTS and any(r == (box_id, "apply") for r in self.ran):
+        if script == RESTAGE_TESTS:
+            assert any(r == (box_id, "apply") for r in self.ran)
             self.ran.append((box_id, "stage"))
             assert "/tmp/reliquary-tests.tgz" in files
             files.pop("/tmp/reliquary-tests.tgz")
@@ -237,6 +239,16 @@ def test_a_shared_task_carries_the_agents_files_and_grades_on_them():
     assert (outcome.status, outcome.reward) == ("graded", 1.0), outcome
     assert [r[1] for r in episode.boxes.ran if r[0] == "s-1"] == ["mark", "capture"]
     assert [r[1] for r in episode.boxes.ran if r[0] == G0] == ["pristine", "stage", "apply", "stage", "test"]
+
+
+def test_the_tests_land_over_the_images_own_and_only_a_restage_clears_them():
+    # A verifier image may bake data into /tests at build (Terminal-Bench Science): the first staging keeps it.
+    assert "rm -rf /tests" not in STAGE_TESTS and RESTAGE_TESTS.startswith("rm -rf /tests && ")
+    assert RESTAGE_TESTS.endswith(STAGE_TESTS)
+
+
+def test_a_separate_tasks_artifacts_may_be_as_large_as_a_shared_tasks_state():
+    assert task_from_harbor(declared()).max_state_bytes == shared_episode().task.max_state_bytes > 512 * 1024**2
 
 
 def test_a_shared_task_never_reads_a_reward_its_state_carried():
