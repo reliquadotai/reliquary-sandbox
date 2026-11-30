@@ -17,11 +17,23 @@ pytest.importorskip("verifiers.v1")
 from fake_boxes import FakeBoxes  # noqa: E402
 
 from reliquary_sandbox.customer_versions import CustomerVersionError, CustomerVersions  # noqa: E402
+from reliquary_sandbox.episode_task import TaskNetwork  # noqa: E402
 from reliquary_sandbox_service.episodes.grader import Grader, run_step  # noqa: E402
 from reliquary_sandbox_service.episodes.testing import ExecResult  # noqa: E402
 from reliquary_sandbox_service.task_runtime import BoxSpec  # noqa: E402
 from reliquary_sandbox_verifiers import customer  # noqa: E402
-from reliquary_sandbox_verifiers.customer_harbor import STAGE_TESTS, reward_of, task_from_harbor  # noqa: E402
+from reliquary_sandbox_verifiers.customer_harbor import (  # noqa: E402
+    RESTAGE_TESTS,
+    SHARED_APPLY_SCRIPT,
+    SHARED_CAPTURE_SCRIPT,
+    SHARED_MARK_SCRIPT,
+    SHARED_PATHS,
+    SHARED_PRISTINE_SCRIPT,
+    SHARED_STATE,
+    STAGE_TESTS,
+    reward_of,
+    task_from_harbor,
+)
 from reliquary_sandbox_verifiers.declaration import TaskDeclarationError  # noqa: E402
 
 IMAGE = "registry.reliqua.ai/harbor/tb3/fix-bug@sha256:" + "c" * 64
@@ -65,6 +77,7 @@ class HarborBoxes(FakeBoxes):
             assert "/tmp/reliquary-tests.tgz" in files and not any(p.startswith("/app/") for p in files)
             files.pop("/logs/verifier/reward.txt", None)
             files["/tests/test.sh"] = b"staged"
+            files.pop("/tmp/reliquary-tests.tgz")
             return ExecResult(b"", b"", 0, False, False)
         if argv[:2] == ["sh", "-c"]:
             self.ran.append((box_id, "collect:" + argv[2]))
@@ -82,12 +95,56 @@ class HarborBoxes(FakeBoxes):
         return super().exec(box_id, argv, **kwargs)
 
 
+class SharedBoxes(HarborBoxes):
+    """A shared task's scripts: the capture carries the agent's /app/out/state in its state, the apply unpacks it
+    over the grading box (and, as a planted tar could, a reward file)."""
+
+    def __init__(self, images, *, capture_exit=0, apply_exit=0, **behaviour):
+        super().__init__(images, **behaviour)
+        self.capture_exit, self.apply_exit = capture_exit, apply_exit
+
+    def exec(self, box_id, argv, **kwargs):
+        files = self._box(box_id)["files"]
+        script = argv[2] if argv[:2] == ["sh", "-c"] else None
+        if script == SHARED_MARK_SCRIPT:
+            self.ran.append((box_id, "mark"))
+            return ExecResult(b"", b"", 0, False, False)
+        if script == SHARED_CAPTURE_SCRIPT:
+            self.ran.append((box_id, "capture"))
+            if not self.capture_exit:
+                self.make_dirs(box_id, "/logs/artifacts")
+                files[SHARED_STATE] = files.get("/app/out/state", b"")
+                files[SHARED_PATHS] = b"paths"
+            return ExecResult(b"", b"", self.capture_exit, False, False)
+        if script == SHARED_PRISTINE_SCRIPT:
+            self.ran.append((box_id, "pristine"))
+            assert SHARED_STATE not in files
+            return ExecResult(b"", b"", 0, False, False)
+        if script == RESTAGE_TESTS:
+            assert any(r == (box_id, "apply") for r in self.ran)
+            self.ran.append((box_id, "stage"))
+            assert "/tmp/reliquary-tests.tgz" in files
+            files.pop("/tmp/reliquary-tests.tgz")
+            files.pop("/logs/verifier/reward.txt", None)
+            return ExecResult(b"", b"", 0, False, False)
+        if script == SHARED_APPLY_SCRIPT:
+            self.ran.append((box_id, "apply"))
+            if not self.apply_exit:
+                self.make_dirs(box_id, "/app/out")
+                files["/app/out/state"] = files.pop(SHARED_STATE)
+                files.pop(SHARED_PATHS)
+                self.make_dirs(box_id, "/logs/verifier")
+                files["/logs/verifier/reward.txt"] = b"1\n"  # what a planted state could carry
+            return ExecResult(b"", b"", self.apply_exit, False, False)
+        return super().exec(box_id, argv, **kwargs)
+
+
 class Episode:
-    def __init__(self, decl=None, **behaviour):
+    def __init__(self, decl=None, boxes=HarborBoxes, **behaviour):
         self.task = task_from_harbor(decl or declared())
         self.spec = BoxSpec(image=self.task.image, workdir=self.task.workdir, env=dict(self.task.env), user=None,
                             memory_bytes=1, nano_cpus=1, pids=16, disk_bytes=1, lifetime_s=60)
-        self.boxes = HarborBoxes([IMAGE], **behaviour)
+        self.boxes = boxes([IMAGE], **behaviour)
         self.boxes.create("s-1", "s-1", self.spec)
         self.grader = Grader(SETTINGS, self.boxes)
         runtime = self.grader.runtime("s-1", self.task, self.task.prepare_timeout_s)
@@ -159,10 +216,88 @@ def test_a_collect_command_that_fails_grades_zero():
     ({"artifacts": [{"source": "/tests/data", "exclude": [], "required": True}]}, "/tests or /logs"),
     ({"artifacts": [{"source": "/logs", "exclude": [], "required": False}]}, "/tests or /logs"),
     ({"collect": ["ok", 3]}, "collect"),
+    ({"verifier_mode": "both"}, "verifier_mode"),
+    ({"network": {"profile": "packages", "agent": True}}, "network is"),
+    ({"network": {"profile": "Packages!", "agent": True, "grading": False}}, "egress profile"),
+    ({"network": {"profile": "packages", "agent": False, "grading": False}}, "at least one phase"),
+    ({"network": {"profile": "packages", "agent": 1, "grading": False}}, "booleans"),
 ])
 def test_a_declaration_that_cannot_be_served_is_refused(change, message):
     with pytest.raises(TaskDeclarationError, match=message):
         task_from_harbor(declared(**change))
+
+
+def shared_episode(**behaviour):
+    return Episode(decl=declared(verifier_mode="shared", artifacts=[]), boxes=SharedBoxes, **behaviour)
+
+
+def test_a_shared_task_carries_the_agents_files_and_grades_on_them():
+    episode = shared_episode()
+    assert episode.task.max_state_bytes > 512 * 1024**2
+    episode.agent_writes("/app/out/state", b"fixed\n")
+    outcome = episode.grade()
+    assert (outcome.status, outcome.reward) == ("graded", 1.0), outcome
+    assert [r[1] for r in episode.boxes.ran if r[0] == "s-1"] == ["mark", "capture"]
+    assert [r[1] for r in episode.boxes.ran if r[0] == G0] == ["pristine", "stage", "apply", "stage", "test"]
+
+
+def test_the_tests_land_over_the_images_own_and_only_a_restage_clears_them():
+    # A verifier image may bake data into /tests at build (Terminal-Bench Science): the first staging keeps it.
+    assert "rm -rf /tests" not in STAGE_TESTS and RESTAGE_TESTS.startswith("rm -rf /tests && ")
+    assert RESTAGE_TESTS.endswith(STAGE_TESTS)
+
+
+def test_a_separate_tasks_artifacts_may_be_as_large_as_a_shared_tasks_state():
+    assert task_from_harbor(declared()).max_state_bytes == shared_episode().task.max_state_bytes > 512 * 1024**2
+
+
+def test_a_shared_task_never_reads_a_reward_its_state_carried():
+    episode = shared_episode()
+    episode.agent_writes("/app/out/state", b"broken\n")
+    assert episode.grade().reward == 0.0  # the apply planted reward.txt; staging again removed it
+
+
+@pytest.mark.parametrize("behaviour, fact", [({"capture_exit": 7}, None), ({"apply_exit": 13}, "state_unappliable")])
+def test_a_shared_state_that_cannot_travel_grades_zero(behaviour, fact):
+    episode = shared_episode(**behaviour)
+    episode.agent_writes("/app/out/state", b"fixed\n")
+    outcome = episode.grade()
+    assert (outcome.status, outcome.reward) == ("graded", 0.0), outcome
+    if fact:
+        assert fact in outcome.facts
+
+
+VERIFIER = "registry.reliqua.ai/harbor/tb3/fix-bug-verifier@sha256:" + "e" * 64
+
+
+def test_a_verifier_image_of_its_own_grades_the_pristine_box_and_never_the_agents_image():
+    decl = declared(verifier_image=VERIFIER, verifier_workdir="/grade")
+    episode = Episode(decl=decl)
+    episode.boxes.images.append(VERIFIER)
+    assert episode.task.images == (IMAGE, VERIFIER)
+    episode.agent_writes("/app/out/state", b"fixed\n")
+    outcome = episode.grade()
+    assert (outcome.status, outcome.reward) == ("graded", 1.0), outcome
+    assert (episode.boxes.specs[G0].image, episode.boxes.specs[G0].workdir) == (VERIFIER, "/grade")
+    assert CustomerVersions.task_images(decl) == [IMAGE, VERIFIER]
+
+
+@pytest.mark.parametrize("change, message", [
+    ({"verifier_image": VERIFIER, "verifier_mode": "shared"}, "agent's own image"),
+    ({"verifier_image": "docker.io/x/v@sha256:" + "e" * 64}, "verifier_image is not one of our"),
+    ({"verifier_workdir": "/grade"}, "verifier_workdir"),
+    ({"verifier_image": VERIFIER, "verifier_workdir": "grade"}, "verifier_workdir"),
+])
+def test_a_verifier_image_declaration_that_cannot_be_served_is_refused(change, message):
+    with pytest.raises(TaskDeclarationError, match=message):
+        task_from_harbor(declared(**change))
+
+
+def test_a_task_is_offline_unless_its_declaration_carries_a_network_plan():
+    assert task_from_harbor(declared()).network is None
+    task = task_from_harbor(declared(network={"profile": "packages", "agent": True, "grading": False}))
+    assert task.network == TaskNetwork(profile="packages", agent=True, grading=False)
+    assert task.network.online("agent") and not task.network.online("grading")
 
 
 def test_reward_files_are_parsed_strictly():

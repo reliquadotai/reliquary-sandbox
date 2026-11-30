@@ -221,6 +221,8 @@ def task_fingerprint(resolved: ResolvedTask) -> str:
             {"name": svc.name, "image": svc.image, "command": list(svc.command),
              "env": dict(svc.env), "user": svc.user, "memory_bytes": svc.memory_bytes,
              "cpus": float(svc.cpus)} for svc in task.services]
+    if task.grading_image is not None:  # likewise: tasks graded in their own image keep their fingerprints
+        declared["grading_image"] = task.grading_image
     if task.network is not None:  # likewise: offline tasks keep their fingerprints
         declared["network"] = {"profile": task.network.profile, "agent": task.network.agent,
                                "grading": task.network.grading}

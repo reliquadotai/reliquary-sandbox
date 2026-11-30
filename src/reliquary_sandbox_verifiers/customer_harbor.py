@@ -17,8 +17,25 @@ pristine grading box:
   stopped, then the reward: `reward.json` (a number, `{"reward": x}`, or several rewards summed as verifiers
   does), else `reward.txt`, else 0. A reward outside [0, 1] grades 0 `reward_out_of_range`.
 
-No code of the version runs outside its boxes, and none of ours runs in them but the image's own `sh`, `tar` and
-`bash`. A root may not cover `/tests` or `/logs/verifier`: the agent's state never reaches the files grading reads.
+A `shared` task (`verifier_mode`, Harbor's `[verifier].environment_mode`: its tests read the agent's box as it was
+left) carries the agent's whole filesystem instead, as reliquary-environments' Terminal-Bench task does:
+
+* prepare marks the time the agent's work starts (`SHARED_MARK`);
+* extract, after the collect commands and every process stopped, tars every file, link and directory whose inode
+  changed since the mark (`find -cnewer`: ctime, which a restored mtime cannot hide) and lists every path (so
+  deletions travel too), both under `/logs/artifacts`, the only root then;
+* grade lists the pristine box's paths before the state arrives, deletes what the agent deleted, unpacks its
+  files over `/`, then stages the tests again and removes the reward files, so nothing the state carried is read
+  as a verdict. A process the agent left running does not travel: such a task fails qualification.
+
+Trust there is Harbor's same-box grading: the agent's files land as root over the whole filesystem.
+
+A separate task whose verifier is an image of its own (`verifier_image`, Harbor's `[verifier].environment` or
+`tests/Dockerfile`) grades in a box of that image (`SandboxTask.grading_image`), at `verifier_workdir` when
+declared; the agent's image never runs there.
+
+No code of the version runs outside its boxes, and none of ours runs in them but shell commands of the image's
+own tools (`sh`, `bash`, `tar`, and for a shared task `find`, `sort`, `comm`, `gzip`, `xargs`). A root may not cover `/tests` or `/logs/verifier`: the agent's state never reaches the files grading reads.
 """
 
 from __future__ import annotations
@@ -31,11 +48,14 @@ import posixpath
 from types import SimpleNamespace
 from typing import Any
 
-from reliquary_sandbox.episode_task import EnvInfraError, GradeResult, SandboxTask
+from verifiers.v1.utils.artifacts import ARTIFACTS_DIR
+
+from reliquary_sandbox.episode_task import EnvInfraError, GradeResult, SandboxTask, TaskNetwork
 
 from .bridge import clearing_commands, decode_state, encode_state
 from .declaration import (
     DEFAULT_TOOLS,
+    ArtifactRoot,
     BridgeDefaults,
     TaskDeclarationError,
     artifact_roots,
@@ -44,16 +64,69 @@ from .declaration import (
     task_limits,
 )
 
-__all__ = ["MAX_TESTS_BYTES", "REWARD_JSON", "REWARD_TXT", "task_from_harbor"]
+__all__ = ["MAX_TESTS_BYTES", "RESTAGE_TESTS", "REWARD_JSON", "REWARD_TXT", "STAGE_TESTS", "task_from_harbor"]
 
 REWARD_JSON = "/logs/verifier/reward.json"
 REWARD_TXT = "/logs/verifier/reward.txt"
 MAX_TESTS_BYTES = 16 * 1024 * 1024
 MAX_REWARD_BYTES = 64 * 1024
-STAGE_TESTS = ("rm -rf /tests && rm -f /logs/verifier/reward.json /logs/verifier/reward.txt && "
+STAGE_TESTS = ("rm -f /logs/verifier/reward.json /logs/verifier/reward.txt && "
                "mkdir -p /logs/verifier /tests && tar -xzf /tmp/reliquary-tests.tgz -C /tests && "
                "rm -f /tmp/reliquary-tests.tgz")
+"""The tests over the pristine box's own ``/tests``, as Harbor uploads them: a verifier image may bake data there
+(Terminal-Bench Science's verifiers download their inputs into ``/tests/assets`` at build)."""
+RESTAGE_TESTS = "rm -rf /tests && " + STAGE_TESTS
+"""After a shared task's state is applied: ``/tests`` from the declaration alone, whatever the state carried."""
 _RESERVED = ("/tests", "/logs/verifier")
+
+SHARED_DIR = "/var/lib/reliquary-harbor"
+SHARED_MARK = f"{SHARED_DIR}/work-start"
+SHARED_GRADE_DIR = "/var/lib/reliquary-harbor-grade"
+SHARED_STATE = "/logs/artifacts/harbor-state.tar.gz"
+SHARED_PATHS = "/logs/artifacts/harbor-paths.gz"
+SHARED_MAX_STATE_BYTES = 512 * 1024**2
+"""The captured files, compressed (a toolchain the agent installs can be a few hundred MB)."""
+_PRUNED = ("./proc", "./sys", "./dev", "./run", "./logs", "./tests", "." + SHARED_DIR, "." + SHARED_GRADE_DIR)
+_WALK = ("walk() { cd / && find . -mindepth 1 \\( " + " -o ".join(f"-path {p}" for p in _PRUNED)
+         + ' -o -path "./${work#/}" \\) -prune -o \\( -type f -o -type l -o -type d \\) "$@" -print0; }\n')
+"""Every regular file, link and directory below `/`, less the pseudo filesystems, Harbor's `/logs` and `/tests`
+and our marks. Sockets, FIFOs and devices never travel."""
+SHARED_MARK_SCRIPT = f"mkdir -p -- {SHARED_DIR} && rm -f -- {SHARED_MARK} && : > {SHARED_MARK}"
+SHARED_CAPTURE_SCRIPT = "set -u\nmax=$1\n" + _WALK + f"""for d in /logs /logs/artifacts; do
+  if [ -L "$d" ] || {{ [ -e "$d" ] && [ ! -d "$d" ]; }}; then rm -f -- "$d" || exit 90; fi
+  mkdir -p -- "$d" || exit 90
+done
+rm -rf -- {SHARED_STATE} {SHARED_PATHS} || exit 90
+[ -f {SHARED_MARK} ] && [ ! -L {SHARED_MARK} ] || exit 3
+work=$(mktemp -d /tmp/reliquary-harbor.XXXXXX) || exit 4
+export LC_ALL=C
+walk > "$work/all" 2>/dev/null
+[ -s "$work/all" ] || exit 5
+walk -cnewer {SHARED_MARK} > "$work/changed" 2>/dev/null
+tar --null --no-recursion -C / -czf "$work/state" -T "$work/changed" 2> "$work/tar.err"
+[ $? -le 1 ] || {{ tail -c 300 "$work/tar.err" >&2; exit 6; }}
+[ "$(wc -c < "$work/state")" -le "$max" ] || exit 7
+gzip -c < "$work/all" > "$work/paths" || exit 8
+mv -f -- "$work/state" {SHARED_STATE} && mv -f -- "$work/paths" {SHARED_PATHS} || exit 90
+cd / && rm -rf -- "$work"
+"""
+"""Exit 90: a path the agent planted could not be cleared; 3-8: no state. Either grades 0 `extract_failed`."""
+SHARED_PRISTINE_SCRIPT = "set -u\nwork=\"\"\n" + _WALK + f"""rm -rf -- {SHARED_GRADE_DIR} && mkdir -p -- {SHARED_GRADE_DIR} || exit 4
+export LC_ALL=C
+walk 2>/dev/null | sort -z > {SHARED_GRADE_DIR}/pristine
+[ -s {SHARED_GRADE_DIR}/pristine ] || exit 5
+"""
+SHARED_APPLY_SCRIPT = f"""set -u
+export LC_ALL=C
+cd /
+[ -f {SHARED_STATE} ] && [ ! -L {SHARED_STATE} ] && [ -f {SHARED_PATHS} ] && [ ! -L {SHARED_PATHS} ] || exit 10
+gzip -dc {SHARED_PATHS} | sort -z > {SHARED_GRADE_DIR}/agent || exit 11
+comm -z -23 {SHARED_GRADE_DIR}/pristine {SHARED_GRADE_DIR}/agent > {SHARED_GRADE_DIR}/deleted || exit 12
+xargs -0 -r rm -rf -- < {SHARED_GRADE_DIR}/deleted
+tar -xzpf {SHARED_STATE} -C / --same-owner 2> {SHARED_GRADE_DIR}/untar.err
+[ $? -le 1 ] || {{ tail -c 300 {SHARED_GRADE_DIR}/untar.err >&2; exit 13; }}
+rm -rf -- {SHARED_STATE} {SHARED_PATHS} {SHARED_GRADE_DIR}
+"""
 
 
 class _CollectFailed(Exception):
@@ -129,6 +202,19 @@ def _data(declared: dict) -> Any:
                            artifacts=[strict(Artifact, a) for a in artifacts])
 
 
+def _network(value: Any) -> TaskNetwork | None:
+    """The declaration's network plan (Catalyst `harbor.task_network`): None offline, else the egress profile and
+    the phases it is online in. A gateway that does not offer the profile for the env refuses the task."""
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) != {"profile", "agent", "grading"}:
+        raise TaskDeclarationError("network is {profile, agent, grading}")
+    try:
+        return TaskNetwork(profile=value["profile"], agent=value["agent"], grading=value["grading"])
+    except ValueError as exc:
+        raise TaskDeclarationError(f"network: {exc}") from None
+
+
 def _overlaps(root: str, reserved: str) -> bool:
     root, reserved = posixpath.normpath(root), posixpath.normpath(reserved)
     return root == reserved or root == "/" or reserved.startswith(root.rstrip("/") + "/") \
@@ -158,6 +244,23 @@ def task_from_harbor(declared: dict, *, defaults: BridgeDefaults = BridgeDefault
     env = _literal_env(declared.get("env"), "env")
     verifier_env = _literal_env(declared.get("verifier_env"), "verifier_env")
     collect = declared.get("collect") or []
+    network = _network(declared.get("network"))
+    shared = declared.get("verifier_mode", "separate")
+    if shared not in ("separate", "shared"):
+        raise TaskDeclarationError("verifier_mode is separate or shared")
+    shared = shared == "shared"
+    verifier_image = None
+    if declared.get("verifier_image") is not None:
+        if shared:
+            raise TaskDeclarationError("a shared task grades in the agent's own image")
+        try:
+            verifier_image = CustomerVersions.task_image(declared, "verifier_image")
+        except CustomerVersionError as exc:
+            raise TaskDeclarationError(str(exc)) from None
+    verifier_workdir = declared.get("verifier_workdir")
+    if verifier_workdir is not None and (verifier_image is None or not isinstance(verifier_workdir, str)
+                                         or not verifier_workdir.startswith("/")):
+        raise TaskDeclarationError("verifier_workdir is an absolute path of a verifier image")
     if not isinstance(collect, list) or not all(isinstance(c, str) and c for c in collect):
         raise TaskDeclarationError("collect is a list of shell commands")
     try:
@@ -168,16 +271,25 @@ def task_from_harbor(declared: dict, *, defaults: BridgeDefaults = BridgeDefault
     if not workdir.startswith("/"):
         raise TaskDeclarationError(f"the workdir {workdir!r} is not absolute")
     roots = artifact_roots(SimpleNamespace(data=data), workdir)
+    if shared:
+        roots = (ArtifactRoot(ARTIFACTS_DIR, True),)
     if any(_overlaps(root.path, reserved) for root in roots for reserved in _RESERVED):
         raise TaskDeclarationError("an artifact root covers /tests or /logs/verifier, which grading reads")
     limits = task_limits(data, defaults)
     scoring_s = grading_timeout_s(data, defaults)
     setup_s = prepare_timeout_s(data, defaults)
-    max_state_bytes = defaults.max_artifact_bytes + 64 * 1024 + 64
+    # A shared task's whole filesystem, or a separate task's collected artifacts (a built firmware, a model):
+    # the same cap for both.
+    max_artifact_bytes = SHARED_MAX_STATE_BYTES + 32 * 1024**2
+    max_state_bytes = max_artifact_bytes + 64 * 1024 + 64
 
     async def prepare(runtime: Any) -> str:
         await runtime.prepare_setup()
         await runtime.prepare_execution([])
+        if shared:
+            marked = await runtime.run(["sh", "-c", SHARED_MARK_SCRIPT], {})
+            if marked.exit_code:
+                raise EnvInfraError(f"marking the agent's start failed (exit {marked.exit_code})")
         return json.dumps({"harbor": content}, sort_keys=True, separators=(",", ":"))
 
     async def extract(runtime: Any) -> bytes:
@@ -190,6 +302,11 @@ def task_from_harbor(declared: dict, *, defaults: BridgeDefaults = BridgeDefault
                     break
         finally:
             await runtime.stop_processes()
+        if failed is None and shared:
+            captured = await runtime.run(["sh", "-c", SHARED_CAPTURE_SCRIPT, "harbor-capture",
+                                          str(SHARED_MAX_STATE_BYTES)], {})
+            if captured.exit_code:
+                failed = f"capturing the agent's files failed (exit {captured.exit_code})"
         if failed is not None:
             raise _CollectFailed(failed)
         present, missing = [], []
@@ -198,13 +315,17 @@ def task_from_harbor(declared: dict, *, defaults: BridgeDefaults = BridgeDefault
                 present.append(root.path)
             elif root.required:
                 missing.append(root.path)
-        archive = await runtime.archive(present, defaults.max_artifact_bytes) if present else b""
+        archive = await runtime.archive(present, max_artifact_bytes) if present else b""
         return encode_state(present, missing, archive)
 
     async def grade(runtime: Any, state: bytes) -> GradeResult:
         present, missing, archive = decode_state(state, roots)
         if missing:
             return GradeResult(0.0, {"missing_artifacts": missing})
+        if shared:
+            listed = await runtime.run(["sh", "-c", SHARED_PRISTINE_SCRIPT], {})
+            if listed.exit_code:
+                raise EnvInfraError(f"listing the grading box failed (exit {listed.exit_code})")
         # Ours, before anything of the agent is in the box: the tests and no reward file.
         await runtime.write("/tmp/reliquary-tests.tgz", tests)
         staged = await runtime.run(["sh", "-c", STAGE_TESTS], {})
@@ -216,6 +337,14 @@ def task_from_harbor(declared: dict, *, defaults: BridgeDefaults = BridgeDefault
                 raise EnvInfraError(f"the absent artifacts could not be cleared: {argv}")
         if present:
             await runtime.restore_archive(archive, present, contained_links=True)
+        if shared:
+            applied = await runtime.run(["sh", "-c", SHARED_APPLY_SCRIPT], {})
+            if applied.exit_code:
+                return GradeResult(0.0, {"state_unappliable": applied.exit_code})
+            await runtime.write("/tmp/reliquary-tests.tgz", tests)
+            again = await runtime.run(["sh", "-c", RESTAGE_TESTS], {})  # nothing the state carried is a verdict
+            if again.exit_code:
+                return GradeResult(0.0, {"tests_unstageable": again.exit_code})
         await runtime.prepare_execution([])
         try:
             await runtime.run(["bash", "/tests/test.sh"], dict(verifier_env))
@@ -232,4 +361,5 @@ def task_from_harbor(declared: dict, *, defaults: BridgeDefaults = BridgeDefault
 
     return SandboxTask(image=image, workdir=workdir, tools=tuple(tools), prepare=prepare, extract=extract,
                        grade=grade, env=env, max_state_bytes=max_state_bytes, prepare_timeout_s=setup_s,
-                       grading_timeout_s=scoring_s, limits=limits, content_sha256=content)
+                       grading_timeout_s=scoring_s, limits=limits, content_sha256=content, network=network,
+                       grading_image=verifier_image, grading_workdir=verifier_workdir)
