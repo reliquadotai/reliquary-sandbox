@@ -67,13 +67,14 @@ _FROM_LIMITS = ("memory_bytes", "disk_bytes", "pids", "wall_s", "per_call_timeou
 
 def default_budgets(limits: TaskLimits | None = None, **overrides: int) -> Budgets:
     """Budgets for a local episode: DEFAULT_BUDGETS, raised or set to what `limits`
-    declares, then `overrides`."""
+    declares (CPU time at least the wall time on every declared CPU), then `overrides`."""
     values = dict(DEFAULT_BUDGETS)
     if limits is not None:
         for name in _FROM_LIMITS:
             value = getattr(limits, name)
             if value is not None:
                 values[name] = value
+        values["cpu_s"] = max(values["cpu_s"], int(values["wall_s"] * (limits.cpus or 1)))
     values.update(overrides)
     return Budgets(**values)
 
@@ -310,9 +311,10 @@ async def run_scripted_episode(gateway: LocalGateway, *, env: str, split: str, i
 
     task = await asyncio.to_thread(resolve_task, gateway, env, split, index)
     session_id = uuid.uuid4().hex
-    token = gateway.issue(env=env, split=split, index=index, image=task.image,
-                          budgets=budgets or default_budgets(task.limits),
-                          session_id=session_id)
+    budgets = budgets or default_budgets(task.limits)
+    # The token outlives the episode's wall budget and its grading (a long task's reference runs for hours).
+    token = gateway.issue(env=env, split=split, index=index, image=task.image, budgets=budgets,
+                          ttl_s=max(3600, int(budgets.wall_s) + 1800), session_id=session_id)
     records: list[dict[str, Any]] = []
     with gateway.record_retries(session_id) as retries, \
             gateway.expect_absent(session_id, absent) if absent else nullcontext():
