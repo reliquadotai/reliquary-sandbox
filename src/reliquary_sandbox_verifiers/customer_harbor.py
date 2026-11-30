@@ -48,9 +48,9 @@ import posixpath
 from types import SimpleNamespace
 from typing import Any
 
-from reliquary_sandbox.episode_task import EnvInfraError, GradeResult, SandboxTask, TaskNetwork
-
 from verifiers.v1.utils.artifacts import ARTIFACTS_DIR
+
+from reliquary_sandbox.episode_task import EnvInfraError, GradeResult, SandboxTask, TaskNetwork
 
 from .bridge import clearing_commands, decode_state, encode_state
 from .declaration import (
