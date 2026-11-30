@@ -179,6 +179,7 @@ class Settings(BaseSettings):
     cathedral_egress_allowlist: list[str] = Field(default_factory=list, max_length=32)
     cathedral_snapshot_ttl_s: int = Field(default=604_800, ge=3600, le=604_800)
     cathedral_max_snapshots: int = Field(default=90, ge=1, le=1000)
+    cathedral_snapshot_min_uses: int = Field(default=2, ge=1, le=1000)
     cathedral_snapshot_parallel: int = Field(default=4, ge=1, le=32)
     cathedral_import_timeout_s: float = Field(default=1800, ge=60)
     cathedral_create_timeout_s: float = Field(default=180, ge=10, le=900)

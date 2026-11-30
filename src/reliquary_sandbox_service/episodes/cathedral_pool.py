@@ -1,9 +1,11 @@
-"""Cathedral task snapshots and the pool of ready forks.
+"""Cathedral task images, snapshots and the pool of ready forks.
 
-One snapshot per (approved image, size): the image is imported (Cathedral's prefetch, needed
-for multi-GB images), booted once, given our root-owned helpers under /.reliquary/bin, then
-snapshotted. Every box is a fork of it: a fresh copy of that disk in ~3-12 s. The pool keeps
-forks booted ahead of demand so an open takes one without waiting."""
+Every approved image is imported (Cathedral's prefetch, needed for multi-GB images): a box can
+start from the import (a cold start, ~1 min, our helpers installed on the way). The images used
+most recently, as many as the account's snapshot quota allows, also get a snapshot: the image
+booted once, given our root-owned helpers under /.reliquary/bin, then snapshotted. A box of
+such an image is a fork of it: a fresh copy of that disk in ~3-12 s. The pool keeps forks
+booted ahead of demand so an open takes one without waiting."""
 
 from __future__ import annotations
 
@@ -50,7 +52,7 @@ def _key(image: str, template: str) -> str:
 
 
 class SnapshotCatalog:
-    """Ready snapshots by (image, size), persisted so a restart reuses them."""
+    """Imports by image and snapshots by (image, size), persisted so a restart reuses them."""
 
     def __init__(self, client: CathedralClient, settings: Any, *, namespace: str,
                  helpers: dict[str, Path], state_path: Path):
@@ -59,23 +61,55 @@ class SnapshotCatalog:
         self.namespace = namespace
         self.helpers = helpers  # name under HELPER_DIR -> local file
         self.state_path = state_path
+        self.imports_path = state_path.with_name(state_path.stem + "-imports.json")
         self._lock = threading.Lock()
         self._building: dict[str, threading.Lock] = {}
         self._failures: dict[str, float] = {}
-        self._entries: dict[str, dict[str, Any]] = self._load()
+        self._pending: set[str] = set()
+        self._jobs = ThreadPoolExecutor(max(1, int(settings.cathedral_snapshot_parallel)),
+                                        thread_name_prefix="cathedral-images")
+        self._entries: dict[str, dict[str, Any]] = self._load(self.state_path)
+        self._imports: dict[str, dict[str, Any]] = self._load(self.imports_path)
+        self._uses: dict[str, dict[str, float]] = {}  # key -> {"n": uses, "at": last use}
+        for key, entry in self._entries.items():
+            self._uses[key] = {"n": float(entry.get("uses") or 0),
+                               "at": float(entry.get("used_at") or 0)}
 
     # -- state ------------------------------------------------------------------
 
-    def _load(self) -> dict[str, dict[str, Any]]:
+    @staticmethod
+    def _load(path: Path) -> dict[str, dict[str, Any]]:
         try:
-            return json.loads(self.state_path.read_text())
+            return json.loads(path.read_text())
         except (OSError, ValueError):
             return {}
 
     def _save(self) -> None:
-        tmp = self.state_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self._entries, indent=1, sort_keys=True))
-        os.replace(tmp, self.state_path)
+        for key, entry in self._entries.items():
+            used = self._uses.get(key)
+            if used:
+                entry["uses"], entry["used_at"] = int(used["n"]), used["at"]
+        for path, data in ((self.state_path, self._entries), (self.imports_path, self._imports)):
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, indent=1, sort_keys=True))
+            os.replace(tmp, path)
+
+    def touch(self, image: str, template: str) -> None:
+        """A box of (image, template) was created: it ranks the image for a snapshot."""
+        with self._lock:
+            used = self._uses.setdefault(_key(image, template), {"n": 0, "at": 0})
+            used["n"] += 1
+            used["at"] = time.time()
+
+    def imported(self, image: str) -> str | None:
+        with self._lock:
+            found = self._imports.get(image)
+            return found["image_id"] if found else None
+
+    def forget_import(self, image: str) -> None:
+        with self._lock:
+            if self._imports.pop(image, None) is not None:
+                self._save()
 
     def _fresh(self, entry: dict[str, Any] | None) -> bool:
         if not entry or entry.get("state") != "ready":
@@ -97,14 +131,20 @@ class SnapshotCatalog:
         return None
 
     def images_ready(self, template: str) -> set[str]:
+        """Images a box can start from: a usable snapshot (fast) or an import (cold start)."""
         with self._lock:
-            return {entry["image"] for entry in self._entries.values()
-                    if entry.get("template") == template and entry.get("state") == "ready"
-                    and float(entry.get("expires_at") or 0) > time.time() + 60}
+            snapped = {entry["image"] for entry in self._entries.values()
+                       if entry.get("template") == template and entry.get("state") == "ready"
+                       and float(entry.get("expires_at") or 0) > time.time() + 60}
+            return snapped | set(self._imports)
 
     def count(self) -> int:
         with self._lock:
             return len(self._entries)
+
+    def imports_count(self) -> int:
+        with self._lock:
+            return len(self._imports)
 
     # -- building ---------------------------------------------------------------
 
@@ -126,7 +166,8 @@ class SnapshotCatalog:
                 self._delete_quietly(old["snapshot_id"])
             return entry
 
-    def _import(self, image: str) -> str:
+    def import_now(self, image: str) -> str:
+        """Import `image` (or find its earlier import) and record its id."""
         imported = self.client.import_image(image)
         image_id = imported.get("image_id")
         deadline = time.monotonic() + self.settings.cathedral_import_timeout_s
@@ -135,11 +176,14 @@ class SnapshotCatalog:
                 raise CathedralError(None, "import_failed", f"{image}: {imported.get('state')}")
             time.sleep(3)
             imported = self.client.get_image(image_id) or {}
+        with self._lock:
+            self._imports[image] = {"image_id": image_id, "imported_at": time.time()}
+            self._save()
         return image_id
 
     def _build(self, image: str, template: str) -> dict[str, Any]:
         started = time.monotonic()
-        image_id = self._import(image)
+        image_id = self.imported(image) or self.import_now(image)
         lifetime = 3600
         room = self.client.create({
             "template": template, "image_id": image_id, "required_hardware": "amd_sev_snp",
@@ -149,8 +193,7 @@ class SnapshotCatalog:
         sandbox_id = room["id"]
         try:
             room = self.client.wait_running(sandbox_id, self.settings.cathedral_create_timeout_s)
-            for name, local in self.helpers.items():
-                self._install(sandbox_id, name, local)
+            self.install_helpers(sandbox_id)
             ttl = int(self.settings.cathedral_snapshot_ttl_s)
             snap = self.client.snapshot(sandbox_id, ttl, {"rq-ns": self.namespace})
             snapshot_id = snap["id"]
@@ -172,22 +215,29 @@ class SnapshotCatalog:
                 "image_id": image_id, "hotel": room.get("hotel"), "state": "ready", "ttl_s": ttl,
                 "expires_at": time.time() + ttl, "built_at": time.time()}
 
-    def _install(self, sandbox_id: str, name: str, local: Path) -> None:
-        data = local.read_bytes()
-        digest = hashlib.sha256(data).hexdigest()
-        staged = f"/work/.rq-helper-{name}"
-        target = f"{HELPER_DIR}/{name}"
-        self.client.put_file(sandbox_id, staged, data)
-        # The image's own sh: our busybox is not installed yet when the first helper goes in.
+    def install_helpers(self, sandbox_id: str) -> None:
+        """Our helpers, root-owned under HELPER_DIR, checked by digest: one upload each, then
+        one exec with the image's own sh (our busybox is not there yet)."""
+        digests, moves = {}, []
+        for name, local in self.helpers.items():
+            data = local.read_bytes()
+            digests[f"{HELPER_DIR}/{name}"] = hashlib.sha256(data).hexdigest()
+            staged = f"/work/.rq-helper-{name}"
+            self.client.put_file(sandbox_id, staged, data)
+            moves += [staged, f"{HELPER_DIR}/{name}"]
         result = self.client.exec(sandbox_id, {"timeout_seconds": 40, "command": [
-            "sh", "-c", 'mkdir -p "$1" && mv -f "$2" "$3" && chown 0:0 "$3" && chmod 0555 "$3" '
-                        '&& chmod 0755 "$1"', "install", HELPER_DIR, staged, target]})
+            "sh", "-c", 'd=$1; shift; mkdir -p "$d" || exit 1\n'
+                        'while [ $# -gt 1 ]; do mv -f "$1" "$2" && chown 0:0 "$2" && chmod 0555 "$2" '
+                        '|| exit 1; shift 2; done\nchmod 0755 "$d" && "$d/busybox" sha256sum "$d"/*',
+            "install", HELPER_DIR, *moves]})
         if result.get("exit_code") not in (0, None) or result.get("timed_out"):
             raise CathedralError(None, "helper_install_failed", str(result.get("stderr"))[:300])
-        check = self.client.exec(sandbox_id, {"timeout_seconds": 40, "command": [
-            f"{HELPER_DIR}/busybox", "sha256sum", target]})
-        if not str(check.get("stdout", "")).startswith(digest):
-            raise CathedralError(None, "helper_install_failed", f"{name}: digest mismatch")
+        found = {}
+        for line in str(result.get("stdout") or "").splitlines():
+            digest, _, path = line.partition("  ")
+            found[path.strip()] = digest
+        if any(found.get(path) != digest for path, digest in digests.items()):
+            raise CathedralError(None, "helper_install_failed", "a helper's digest does not match")
 
     def _delete_quietly(self, snapshot_id: str) -> None:
         try:
@@ -197,28 +247,73 @@ class SnapshotCatalog:
 
     # -- maintenance ------------------------------------------------------------
 
-    def maintain(self, images: list[str], template: str, *, executor: ThreadPoolExecutor) -> None:
-        """Build missing or ageing snapshots of `images` (in order, within the snapshot cap),
-        drop those of images no longer listed. Failed builds back off for 10 minutes."""
-        wanted = list(dict.fromkeys(images))[: self.settings.cathedral_max_snapshots]
+    def wanted(self, images: list[str], template: str) -> list[str]:
+        """The images that keep a snapshot, at most `cathedral_max_snapshots`: those used at
+        least `cathedral_snapshot_min_uses` times, most recent first, then the approved order
+        (a fresh gateway snapshots its first images before any use)."""
+        cap = int(self.settings.cathedral_max_snapshots)
+        floor = int(getattr(self.settings, "cathedral_snapshot_min_uses", 2))
+        approved = list(dict.fromkeys(images))
         with self._lock:
-            stale = [key for key, entry in self._entries.items()
-                     if entry.get("template") == template and entry["image"] not in wanted]
-            for key in stale:
-                entry = self._entries.pop(key)
-                self._delete_quietly(entry["snapshot_id"])
-            if stale:
+            uses = {image: self._uses.get(_key(image, template), {"n": 0, "at": 0})
+                    for image in approved}
+        hot = sorted((image for image in approved if uses[image]["n"] >= floor),
+                     key=lambda image: -uses[image]["at"])
+        cold = [image for image in approved if uses[image]["n"] < floor]
+        return (hot + cold)[:cap]
+
+    def maintain(self, images: list[str], template: str) -> None:
+        """Import every approved image; keep snapshots of `wanted` ones (building missing or
+        ageing ones, deleting the others); drop what is no longer approved. Work runs on the
+        catalog's own threads and never blocks this call; a failure backs off for 10 minutes."""
+        approved = set(images)
+        wanted = self.wanted(images, template)
+        with self._lock:
+            evicted = [key for key, entry in self._entries.items()
+                       if entry.get("template") == template and entry["image"] not in wanted
+                       and key not in self._pending]
+            dropped = [self._entries.pop(key)["snapshot_id"] for key in evicted]
+            unlisted = [image for image in self._imports if image not in approved]
+            for image in unlisted:
+                del self._imports[image]
+            if dropped or unlisted:
                 self._save()
+        for snapshot_id in dropped:
+            self._delete_quietly(snapshot_id)
         now = time.monotonic()
-        due = [image for image in wanted if not self.ready(image, template)
-               and now - self._failures.get(_key(image, template), -1e9) > 600]
-        futures = {image: executor.submit(self.ensure, image, template) for image in due}
-        for image, future in futures.items():
+
+        def due(key: str) -> bool:
+            return key not in self._pending and now - self._failures.get(key, -1e9) > 600
+
+        for image in wanted:  # snapshots first: they also import
+            key = _key(image, template)
+            if not self.ready(image, template) and due(key):
+                self._submit(key, self.ensure, image, template)
+        for image in images:
+            key = "import|" + image
+            if self.imported(image) is None and due(key):
+                self._submit(key, self.import_now, image)
+
+    def _submit(self, key: str, work: Any, *args: Any) -> None:
+        with self._lock:
+            if key in self._pending:
+                return
+            self._pending.add(key)
+
+        def run() -> None:
             try:
-                future.result()
+                work(*args)
             except Exception:
-                self._failures[_key(image, template)] = time.monotonic()
-                _log.warning("cathedral: snapshot of %s failed", image, exc_info=True)
+                self._failures[key] = time.monotonic()
+                _log.warning("cathedral: %s failed", key, exc_info=True)
+            finally:
+                with self._lock:
+                    self._pending.discard(key)
+
+        self._jobs.submit(run)
+
+    def close(self) -> None:
+        self._jobs.shutdown(wait=False, cancel_futures=True)
 
 
 class ForkPool:
@@ -250,6 +345,36 @@ class ForkPool:
         sandbox_id = room["id"]
         try:
             self.client.wait_running(sandbox_id, timeout_s or self.settings.cathedral_create_timeout_s)
+        except Exception:
+            try:
+                self.client.delete(sandbox_id)
+            except CathedralError:
+                pass
+            raise
+        return sandbox_id
+
+    def cold(self, image: str, template: str, *, labels: dict[str, str], lifetime_s: float,
+             timeout_s: float | None = None) -> str:
+        """A running room started from the image's import (no snapshot): slower, ~1 min, and
+        given our helpers before it is handed out (raises CathedralError)."""
+        lifetime = int(min(MAX_LIFETIME_S, max(600, lifetime_s)))
+        for attempt in range(2):
+            image_id = self.catalog.imported(image) or self.catalog.import_now(image)
+            try:
+                room = self.client.create({
+                    "template": template, "image_id": image_id,
+                    "required_hardware": "amd_sev_snp", "network": "deny_all",
+                    "lifetime_seconds": lifetime, "max_spend_usd": spend_cap(template, lifetime),
+                    "labels": labels})
+                break
+            except CathedralError as exc:
+                if attempt or exc.infra:
+                    raise
+                self.catalog.forget_import(image)  # the import is gone: import it again
+        sandbox_id = room["id"]
+        try:
+            self.client.wait_running(sandbox_id, timeout_s or self.settings.cathedral_create_timeout_s)
+            self.catalog.install_helpers(sandbox_id)
         except Exception:
             try:
                 self.client.delete(sandbox_id)
