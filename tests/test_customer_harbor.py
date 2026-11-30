@@ -17,6 +17,7 @@ pytest.importorskip("verifiers.v1")
 from fake_boxes import FakeBoxes  # noqa: E402
 
 from reliquary_sandbox.customer_versions import CustomerVersionError, CustomerVersions  # noqa: E402
+from reliquary_sandbox.episode_task import TaskNetwork  # noqa: E402
 from reliquary_sandbox_service.episodes.grader import Grader, run_step  # noqa: E402
 from reliquary_sandbox_service.episodes.testing import ExecResult  # noqa: E402
 from reliquary_sandbox_service.task_runtime import BoxSpec  # noqa: E402
@@ -159,10 +160,21 @@ def test_a_collect_command_that_fails_grades_zero():
     ({"artifacts": [{"source": "/tests/data", "exclude": [], "required": True}]}, "/tests or /logs"),
     ({"artifacts": [{"source": "/logs", "exclude": [], "required": False}]}, "/tests or /logs"),
     ({"collect": ["ok", 3]}, "collect"),
+    ({"network": {"profile": "packages", "agent": True}}, "network is"),
+    ({"network": {"profile": "Packages!", "agent": True, "grading": False}}, "egress profile"),
+    ({"network": {"profile": "packages", "agent": False, "grading": False}}, "at least one phase"),
+    ({"network": {"profile": "packages", "agent": 1, "grading": False}}, "booleans"),
 ])
 def test_a_declaration_that_cannot_be_served_is_refused(change, message):
     with pytest.raises(TaskDeclarationError, match=message):
         task_from_harbor(declared(**change))
+
+
+def test_a_task_is_offline_unless_its_declaration_carries_a_network_plan():
+    assert task_from_harbor(declared()).network is None
+    task = task_from_harbor(declared(network={"profile": "packages", "agent": True, "grading": False}))
+    assert task.network == TaskNetwork(profile="packages", agent=True, grading=False)
+    assert task.network.online("agent") and not task.network.online("grading")
 
 
 def test_reward_files_are_parsed_strictly():

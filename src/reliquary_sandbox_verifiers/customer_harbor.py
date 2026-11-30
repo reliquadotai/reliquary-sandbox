@@ -31,7 +31,7 @@ import posixpath
 from types import SimpleNamespace
 from typing import Any
 
-from reliquary_sandbox.episode_task import EnvInfraError, GradeResult, SandboxTask
+from reliquary_sandbox.episode_task import EnvInfraError, GradeResult, SandboxTask, TaskNetwork
 
 from .bridge import clearing_commands, decode_state, encode_state
 from .declaration import (
@@ -129,6 +129,19 @@ def _data(declared: dict) -> Any:
                            artifacts=[strict(Artifact, a) for a in artifacts])
 
 
+def _network(value: Any) -> TaskNetwork | None:
+    """The declaration's network plan (Catalyst `harbor.task_network`): None offline, else the egress profile and
+    the phases it is online in. A gateway that does not offer the profile for the env refuses the task."""
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) != {"profile", "agent", "grading"}:
+        raise TaskDeclarationError("network is {profile, agent, grading}")
+    try:
+        return TaskNetwork(profile=value["profile"], agent=value["agent"], grading=value["grading"])
+    except ValueError as exc:
+        raise TaskDeclarationError(f"network: {exc}") from None
+
+
 def _overlaps(root: str, reserved: str) -> bool:
     root, reserved = posixpath.normpath(root), posixpath.normpath(reserved)
     return root == reserved or root == "/" or reserved.startswith(root.rstrip("/") + "/") \
@@ -158,6 +171,7 @@ def task_from_harbor(declared: dict, *, defaults: BridgeDefaults = BridgeDefault
     env = _literal_env(declared.get("env"), "env")
     verifier_env = _literal_env(declared.get("verifier_env"), "verifier_env")
     collect = declared.get("collect") or []
+    network = _network(declared.get("network"))
     if not isinstance(collect, list) or not all(isinstance(c, str) and c for c in collect):
         raise TaskDeclarationError("collect is a list of shell commands")
     try:
@@ -232,4 +246,4 @@ def task_from_harbor(declared: dict, *, defaults: BridgeDefaults = BridgeDefault
 
     return SandboxTask(image=image, workdir=workdir, tools=tuple(tools), prepare=prepare, extract=extract,
                        grade=grade, env=env, max_state_bytes=max_state_bytes, prepare_timeout_s=setup_s,
-                       grading_timeout_s=scoring_s, limits=limits, content_sha256=content)
+                       grading_timeout_s=scoring_s, limits=limits, content_sha256=content, network=network)
