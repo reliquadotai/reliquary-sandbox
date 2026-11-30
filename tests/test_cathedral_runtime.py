@@ -151,6 +151,9 @@ class FakeCatalog:
     def count(self):
         return len(self.ready_images)
 
+    def touch(self, image, template):
+        self.touched = getattr(self, "touched", []) + [image]
+
 
 class FakePool:
     def __init__(self, api):
@@ -463,3 +466,19 @@ def test_restore_root_clears_and_extracts_in_one_exec(setup):
     link.symlink_to(root)
     with pytest.raises(InfraFault, match="symlink"):
         runtime.restore_root(box, str(link), buf.getvalue(), spec.workdir, timeout_s=lambda: 60)
+
+
+def test_calls_as_another_user_go_through_rq_setuid(setup, monkeypatch):
+    api, runtime, _, spec = setup
+    box = _box(runtime, spec)
+    for script in (cr.EXEC_WRAP, cr.JOB):
+        assert "@S@" not in script and cr.SETUID in script
+    seen = []
+    real = api._run
+    api._run = lambda body, timeout: seen.append(body["command"]) or real(body, timeout)
+    plain = runtime.exec(box, ["sh", "-c", "echo hi"], timeout_s=5, output_limit=100, user="1000:1000")
+    monkeypatch.setattr(cr, "SYNC_MAX_S", 0.5)
+    detached = runtime.exec(box, ["sh", "-c", "echo hi"], timeout_s=5, output_limit=100,
+                            user="1000:1000")
+    assert plain.stdout == detached.stdout == b"hi\n" and plain.exit_code == 0
+    assert all("1000" in command for command in seen)

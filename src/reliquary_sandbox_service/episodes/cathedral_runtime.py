@@ -84,7 +84,7 @@ s=-1; [ -f "$t.s" ] && read -r s < "$t.s"
 read -r _ us ni sy _ _ irq sirq st _ < /proc/stat
 printf '\nRQX-END %s %s %s\n' "$s" "$c0" $((us + ni + sy + irq + sirq + st))
 $B rm -f "$t.e" "$t.s"; case $i in -|@) ;; *) $B rm -f "$i" ;; esac
-""".replace("@S@", SETUID))
+""").replace("@S@", SETUID)
 # SIGKILL everything except PID 1 (the room's `sleep infinity`), this shell's ancestors and
 # the other children of the EXEC_WRAP running it (its base64 encoder). Cathedral starts each
 # exec from outside the room (parent pid 0), so the agent's leftovers are all the rest.
@@ -276,7 +276,8 @@ class CathedralBoxRuntime(TaskBoxRuntime):
                 "runsc_version": None, "busybox_version": ".".join(map(str, version)),
                 "host_cpus": cpus * int(self.settings.episode_capacity) * 2,
                 "cpu_overcommitted": False, "pool": self.pool.size(),
-                "snapshots": self.catalog.count()}
+                "snapshots": self.catalog.count(),
+                "imports": getattr(self.catalog, "imports_count", lambda: None)()}
 
     def start_maintenance(self) -> None:
         if self._maintenance is not None:
@@ -286,7 +287,7 @@ class CathedralBoxRuntime(TaskBoxRuntime):
             while not self._stop.is_set():
                 images = approved_episode_images(self.settings)
                 try:
-                    self.catalog.maintain(images, self.template, executor=self._workers)
+                    self.catalog.maintain(images, self.template)
                     self.pool.refill(self.images_present(), self.template, executor=self._workers)
                 except Exception:
                     _log.warning("cathedral maintenance failed", exc_info=True)
@@ -298,6 +299,9 @@ class CathedralBoxRuntime(TaskBoxRuntime):
     def close(self) -> None:
         self._stop.set()
         self.pool.drain()
+        closing = getattr(self.catalog, "close", None)
+        if closing is not None:
+            closing()
 
     def disk_free_bytes(self) -> int:
         return 1 << 50  # each room has its own disk
@@ -331,13 +335,15 @@ class CathedralBoxRuntime(TaskBoxRuntime):
         try:
             if sandbox_id is not None:
                 self.api.set_labels(sandbox_id, labels)
+            elif self.catalog.usable(spec.image, template) is None:
+                sandbox_id = self.pool.cold(spec.image, template, labels=labels,
+                                            lifetime_s=spec.lifetime_s + 900)
             else:
-                if self.catalog.usable(spec.image, template) is None:
-                    self.catalog.ensure(spec.image, template)
                 sandbox_id = self.pool.fork(spec.image, template, labels=labels,
                                             lifetime_s=spec.lifetime_s + 900)
             if network != "deny_all":
                 self.api.set_network(sandbox_id, network, allow)
+            self.catalog.touch(spec.image, template)
         except CathedralError as exc:
             if sandbox_id is not None:
                 self._delete_room(sandbox_id)
