@@ -175,7 +175,14 @@ def create_app(settings=None, runtime=None, task_runtime=None):
         episode_pool = None
         transcript_pool = None
         try:
-            backend = runtime if runtime is not None else DockerRuntime(settings)
+            if runtime is not None:
+                backend = runtime
+            elif getattr(settings, "episode_boxes_backend", "docker") == "cathedral":
+                from .runtime import EpisodesOnlyRuntime
+
+                backend = EpisodesOnlyRuntime(settings)  # no Docker daemon on this gateway
+            else:
+                backend = DockerRuntime(settings)
             backend.readiness()
             manager = Manager(settings, backend)
             manager.reconcile()

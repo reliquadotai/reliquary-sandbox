@@ -608,3 +608,36 @@ class DockerRuntime:
 
     def checkpoint(self, sandbox_id: str, checkpoint_id: str) -> bytes:
         return self.export_workspace(sandbox_id)
+
+
+class EpisodesOnlyRuntime(DockerRuntime):
+    """The tenant backend of a gateway whose task boxes live elsewhere (Cathedral): no Docker
+    daemon. It keeps the state directory's namespace (the boxes are labelled with it) and
+    refuses every tenant sandbox."""
+
+    def __init__(self, settings: Any):
+        self.settings = settings
+        try:
+            self._namespace = self._load_namespace()
+        except RuntimeUnavailable:
+            raise
+        except (OSError, ValueError, UnicodeError) as exc:
+            raise RuntimeUnavailable("Runtime ownership state is unavailable") from exc
+        self.client = None
+
+    def readiness(self) -> dict[str, Any]:
+        return {"ready": True, "runtime": "none", "images": 0}
+
+    def managed_sandboxes(self) -> dict[str, str]:
+        return {}
+
+    def status(self, sandbox_id: str) -> str:
+        return "deleted"
+
+    def delete(self, sandbox_id: str) -> None:
+        pass
+
+    def _refuse(self, *args: Any, **kwargs: Any) -> Any:
+        raise RuntimeUnavailable("Tenant sandboxes are off on this gateway")
+
+    create = execute = upload = download = export_workspace = import_workspace = _refuse
