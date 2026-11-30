@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import errno
 import hashlib
 import json
 import logging
@@ -72,6 +73,7 @@ t=/dev/shm/.rq-x.$1; u=$2; g=$3; w=$4; i=$5; p=$6; shift 6
 B=@B@
 run() { if [ "$u" = - ]; then "$@"; else @S@ "$u" "$g" "$@"; fi; }
 """ + PREPARE + r"""
+read -r _ us ni sy _ _ irq sirq st _ < /proc/stat; c0=$((us + ni + sy + irq + sirq + st))
 { case $i in
     -) run "$@" </dev/null 2>"$t.e" ;;
     @) $B base64 -d | run "$@" 2>"$t.e" ;;
@@ -80,7 +82,7 @@ run() { if [ "$u" = - ]; then "$@"; else @S@ "$u" "$g" "$@"; fi; }
 printf '\nRQX-ERR '; $B base64 -w 0 "$t.e" 2>/dev/null
 s=-1; [ -f "$t.s" ] && read -r s < "$t.s"
 read -r _ us ni sy _ _ irq sirq st _ < /proc/stat
-printf '\nRQX-END %s %s\n' "$s" $((us + ni + sy + irq + sirq + st))
+printf '\nRQX-END %s %s %s\n' "$s" "$c0" $((us + ni + sy + irq + sirq + st))
 $B rm -f "$t.e" "$t.s"; case $i in -|@) ;; *) $B rm -f "$i" ;; esac
 """.replace("@S@", SETUID))
 # SIGKILL everything except PID 1 (the room's `sleep infinity`), this shell's ancestors and
@@ -124,8 +126,9 @@ if [ -f "$t.s" ]; then read -r s < "$t.s"; elif alive; then printf 'RQX-WAIT'; e
 $B cat "$t.o" 2>/dev/null
 printf '\nRQX-ERR '; $B base64 -w 0 "$t.e" 2>/dev/null
 read -r _ us ni sy _ _ irq sirq st _ < /proc/stat
-printf '\nRQX-END %s %s\n' "$s" $((us + ni + sy + irq + sirq + st))
-$B rm -f "$t.o" "$t.e" "$t.c" "$t.s" "$t.f" "$t.p" "$t.i"
+c0=$($B cat "$t.0" 2>/dev/null)
+printf '\nRQX-END %s %s %s\n' "$s" "${c0:-0}" $((us + ni + sy + irq + sirq + st))
+$B rm -f "$t.o" "$t.e" "$t.c" "$t.s" "$t.f" "$t.p" "$t.i" "$t.0"
 case $i in /work/.rq-in.*) $B rm -f "$i" ;; esac
 """
 # $1 JOB, $2 nonce, $3 uid, $4 gid, $5 workdir, $6 stdin, $7 workdir to prepare, $8 byte cap,
@@ -135,6 +138,7 @@ J=$1; t=/dev/shm/.rq-x.$2; u=$3; g=$4; w=$5; i=$6; p=$7; n=$8; k=$9; shift 9
 B=@B@
 """ + PREPARE + r"""
 case $i in -) i=/dev/null ;; @) $B base64 -d > "$t.i" || exit 1; i=$t.i ;; esac
+read -r _ us ni sy _ _ irq sirq st _ < /proc/stat; echo $((us + ni + sy + irq + sirq + st)) > "$t.0"
 $B setsid $B sh -c "$J" job "$t" "$u" "$g" "$i" "$n" "$@" < /dev/null > /dev/null 2>&1 &
 echo $! > "$t.p"
 """ + _WAIT)
@@ -147,7 +151,10 @@ KILL_JOB = _script(r"""
 B=@B@; q=$($B cat "/dev/shm/.rq-x.$1.p" 2>/dev/null)
 [ -n "$q" ] && { $B kill -s KILL -- "-$q" 2>/dev/null || $B kill -s KILL "$q" 2>/dev/null; }; exit 0
 """)
-_END = re.compile(r"\nRQX-ERR ([A-Za-z0-9+/=]*)\nRQX-END (-?\d+) (\d+)\n?\Z")
+# CLEAR_ROOT then TAR_EXTRACT ($1 root, $2 extraction directory); rm failing exits 4.
+RESTORE_ROOT = _script('[ -L "$1" ] && exit 3; @B@ rm -rf -- "$1" || exit 4; '
+                       '@B@ mkdir -p -- "$2" && cd -- "$2" && exec @B@ tar -xof -')
+_END = re.compile(r"\nRQX-ERR ([A-Za-z0-9+/=]*)\nRQX-END (-?\d+) (\d+) (\d+)\n?\Z")
 
 
 def _waiting(reply: dict[str, Any]) -> bool:
@@ -583,11 +590,29 @@ class CathedralBoxRuntime(TaskBoxRuntime):
                 return ExecResult(data[:output_limit], b"", -1, True, len(data) > output_limit)
             raise self.classify_failure(box_id, "Box execution failed: the output was lost")
         stdout, stderr = _b64(out[:found.start()]), _b64(found.group(1))
-        self._cpu_last[box_id] = int(found.group(3)) * (1_000_000_000 // CLK_TCK)
-        self._cpu_at[box_id] = time.monotonic()
+        self._cpu_seen(box_id, int(found.group(3)), int(found.group(4)))
         truncated = len(stdout) > output_limit or len(stderr) > output_limit
         code = -1 if timed_out else int(found.group(2))
         return ExecResult(stdout[:output_limit], stderr[:output_limit], code, timed_out, truncated)
+
+    def restore_root(self, box_id: str, root: str, data: bytes, dest_root: str, *,
+                     user: str | None = None, timeout_s: Callable[[], float | None] | None = None
+                     ) -> None:
+        """clear_root then tar_extract in one exec (each call costs a round trip here)."""
+        left = (timeout_s or (lambda: None))()
+        result = self.exec(box_id, [HELPER, "sh", "-c", RESTORE_ROOT, "restore", root, dest_root],
+                           timeout_s=_bounded(420, left), output_limit=4096, stdin=data,
+                           workdir="/", user=self._numeric_user(box_id, user))
+        self._check_helper_result(box_id, result, "Restoring the state",
+                                  budget=_cut_by_budget(420, left))
+        if result.exit_code == 3:
+            raise InfraFault(f"The restore root {root} is a symlink in the image")
+        if result.exit_code != 0:
+            if b"No space left" in result.stderr:
+                raise OSError(errno.ENOSPC, "No space left on device", dest_root)
+            what = "rm" if result.exit_code == 4 else "tar"
+            raise OSError(errno.EIO, f"{what} failed: "
+                          + result.stderr[-300:].decode("utf-8", "replace"))
 
     def stop_processes(self, box_id: str, *, timeout_s: float) -> None:
         result = self.exec(box_id, [HELPER, "sh", "-c", STOP_PROCESSES, "stop"],
@@ -600,12 +625,31 @@ class CathedralBoxRuntime(TaskBoxRuntime):
 
     # -- accounting -----------------------------------------------------------------
 
+    def _cpu_seen(self, box_id: str, start: int, end: int) -> None:
+        """The room's counter counts its boot and its idle time in the pool: the box's CPU is
+        what it used from the start of its first exec (that start is kept as its base)."""
+        with self._state_lock:
+            record = self._rooms.get(box_id)
+            if record is None:
+                return
+            if "cpu_base" not in record:
+                record["cpu_base"] = start
+                self._save()
+            base = record["cpu_base"]
+        self._cpu_last[box_id] = max(0, end - base) * (1_000_000_000 // CLK_TCK)
+        self._cpu_at[box_id] = time.monotonic()
+
     def cpu_ns(self, box_id: str) -> int:
-        """The room's busy CPU (it is the box's VM), read at the end of every exec; a reading
-        older than 2 s costs one more exec. A room that stopped reports its last reading."""
+        """The box's busy CPU since its first exec (its room is its VM), read at the end of
+        every exec; a reading older than 2 s costs one more exec, a box that never ran an
+        exec used none. A room that stopped reports its last reading."""
         seen = self._cpu_at.get(box_id)
         if seen is not None and time.monotonic() - seen < 2.0:
             return self._cpu_last[box_id]
+        with self._state_lock:
+            fresh = box_id in self._rooms and "cpu_base" not in self._rooms[box_id]
+        if fresh:
+            return 0
         try:
             self.exec(box_id, [HELPER, "true"], timeout_s=20, output_limit=64, user="0",
                       workdir="/")

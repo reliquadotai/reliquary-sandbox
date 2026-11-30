@@ -206,7 +206,10 @@ def test_exec_carries_binary_output_stderr_status_and_env(setup):
     assert result.stdout == b"\xff\x00ok"
     assert result.stderr == b"e\nt1x\n"
     assert (result.exit_code, result.timed_out, result.truncated) == (5, False, False)
-    assert runtime.cpu_ns(box) > 0  # read from the trailer, no extra exec
+    calls = []
+    real = api.exec
+    api.exec = lambda sid, body: calls.append(body) or real(sid, body)
+    assert runtime.cpu_ns(box) >= 0 and calls == []  # read from the trailer, no extra exec
 
 
 def test_exec_binary_stdin_inline_and_uploaded(setup, monkeypatch):
@@ -422,3 +425,41 @@ def test_client_retries_keyed_writes_and_reports_codes():
         time.sleep = time_sleep
     assert info.value.code == "unknown_sealed_template" and not info.value.infra
     assert seen[0] == seen[1]  # the retry reused the key
+
+
+def test_cpu_counts_from_the_first_exec(setup):
+    api, runtime, _, spec = setup
+    box = _box(runtime, spec)
+    calls = []
+    real = api.exec
+    api.exec = lambda sid, body: calls.append(body) or real(sid, body)
+    assert runtime.cpu_ns(box) == 0 and calls == []  # a fresh box used nothing: no exec
+    runtime.exec(box, ["sh", "-c", "i=0; while [ $i -lt 200000 ]; do i=$((i+1)); done"],
+                 timeout_s=30, output_limit=10)
+    used = runtime.cpu_ns(box)
+    assert 0 < used < 60 * 10**9  # the host's whole counter would be far larger
+    assert runtime._rooms[box]["cpu_base"] > 0
+
+
+def test_restore_root_clears_and_extracts_in_one_exec(setup):
+    import io
+    import tarfile
+    api, runtime, _, spec = setup
+    box = _box(runtime, spec)
+    root = Path(spec.workdir) / "state"
+    (root / "old").mkdir(parents=True)
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        info = tarfile.TarInfo("state/new.txt")
+        info.size = 2
+        tar.addfile(info, io.BytesIO(b"hi"))
+    calls = []
+    real = api.exec
+    api.exec = lambda sid, body: calls.append(body) or real(sid, body)
+    runtime.restore_root(box, str(root), buf.getvalue(), spec.workdir, timeout_s=lambda: 60)
+    assert len(calls) == 1 and not (root / "old").exists()
+    assert (root / "new.txt").read_bytes() == b"hi"
+    link = Path(spec.workdir) / "link"
+    link.symlink_to(root)
+    with pytest.raises(InfraFault, match="symlink"):
+        runtime.restore_root(box, str(link), buf.getvalue(), spec.workdir, timeout_s=lambda: 60)

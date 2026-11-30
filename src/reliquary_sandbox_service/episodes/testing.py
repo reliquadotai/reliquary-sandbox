@@ -372,6 +372,11 @@ class FakeBoxes:
             raise ValueError("the archive exceeds the bound")
         return data
 
+    def restore_root(self, box_id, root, data, dest_root, *, user=None, timeout_s=None):
+        left = timeout_s or (lambda: None)
+        self.clear_root(box_id, root, user=user, timeout_s=left())
+        self.tar_extract(box_id, data, dest_root, user=user, timeout_s=left())
+
     def tar_extract(self, box_id, data, dest_root, *, user=None, timeout_s=None):
         box = self._box(box_id)
         self.helper_calls.append(("tar_extract", box_id, {"user": user, "timeout_s": timeout_s}))
