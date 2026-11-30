@@ -350,9 +350,8 @@ class LocalRuntime:
             for root, directory, clean in rebuilt:
                 # Clear first, as verifiers' restore does: deleted files stay
                 # deleted and image symlinks inside the root are never written through.
-                self.boxes.clear_root(self.box_id, root, user=self.user, timeout_s=left())
-                self.boxes.tar_extract(self.box_id, clean, directory, user=self.user,
-                                       timeout_s=left())
+                self.boxes.restore_root(self.box_id, root, clean, directory, user=self.user,
+                                        timeout_s=left)
             restored: list[str] = []
             for root in roots:
                 # The parent's canonical form, never the root's own: a root that

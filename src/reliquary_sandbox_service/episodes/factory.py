@@ -16,7 +16,11 @@ _log = logging.getLogger(__name__)
 def build_episode_manager(settings: Any, backend: Any, store: Any, boxes: Any = None) -> EpisodeManager:
     """Blocks (Docker, subprocesses, env imports): call it from a worker thread.
     Refuses a host that fails the preflight (with the quota probe)."""
-    if boxes is None:
+    if boxes is None and getattr(settings, "episode_boxes_backend", "docker") == "cathedral":
+        from .cathedral_runtime import CathedralBoxRuntime
+
+        boxes = CathedralBoxRuntime(settings, namespace=backend.namespace)
+    elif boxes is None:
         from ..task_runtime import TaskBoxRuntime
 
         boxes = TaskBoxRuntime(settings, client=backend.client, namespace=backend.namespace)

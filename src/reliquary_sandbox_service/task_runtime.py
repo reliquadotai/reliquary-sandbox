@@ -1717,6 +1717,15 @@ class TaskBoxRuntime:
         if result.exit_code != 0:
             raise OSError(errno.EIO, "rm failed: " + result.stderr[-300:].decode("utf-8", "replace"))
 
+    def restore_root(self, box_id: str, root: str, data: bytes, dest_root: str, *,
+                     user: str | None = None, timeout_s: Callable[[], float | None] | None = None
+                     ) -> None:
+        """Clear `root` (`clear_root`), then extract `data` into `dest_root`. A runtime
+        whose calls are slow may do both in one call. `timeout_s` gives what is left."""
+        left = timeout_s or (lambda: None)
+        self.clear_root(box_id, root, user=user, timeout_s=left())
+        self.tar_extract(box_id, data, dest_root, user=user, timeout_s=left())
+
     def tar_extract(self, box_id: str, data: bytes, dest_root: str, *, user: str | None = None,
                     timeout_s: float | None = None) -> None:
         """Extract a tar (already vetted by the caller) into `dest_root` with

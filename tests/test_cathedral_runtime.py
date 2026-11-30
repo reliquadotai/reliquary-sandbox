@@ -1,0 +1,465 @@
+"""CathedralBoxRuntime over a fake Cathedral API that really runs EXEC_WRAP with a local busybox."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import shutil
+import signal
+import subprocess
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from reliquary_sandbox_service.episodes import cathedral_runtime as cr
+from reliquary_sandbox_service.episodes.cathedral_client import CathedralClient, CathedralError
+from reliquary_sandbox_service.episodes.cathedral_pool import spend_cap, template_for
+from reliquary_sandbox_service.task_runtime import BoxFault, BoxSpec, InfraFault
+
+BUSYBOX = shutil.which("busybox")
+IMAGE = "registry.example/task@sha256:" + "b" * 64
+pytestmark = pytest.mark.skipif(BUSYBOX is None, reason="needs a local busybox")
+
+
+class FakeCathedral:
+    """Rooms are dicts; execs run locally with the room paths mapped under `root`."""
+
+    def __init__(self, root: Path):
+        self.root = root
+        self.rooms: dict[str, dict] = {}
+        self.execs: dict[str, dict] = {}
+        self.calls: list[tuple] = []
+        self.created = 0
+        self.stdout_override: str | None = None
+        setuid = root / "rq-setuid"
+        setuid.write_text('#!/bin/sh\nshift 2\nexec "$@"\n')  # ids ignored: tests run unprivileged
+        setuid.chmod(0o755)
+        (root / "work").mkdir()
+
+    def _map(self, text: str) -> str:
+        if text.startswith("/work/"):  # a room's /work, where uploads land
+            text = f"{self.root}{text}"
+        return text.replace(cr.HELPER, BUSYBOX).replace(cr.SETUID, str(self.root / "rq-setuid"))
+
+    def _run(self, body: dict, timeout: float) -> subprocess.Popen:
+        argv = [self._map(arg) for arg in body["command"]]
+        return subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, start_new_session=True,
+                                env={"PATH": "/usr/bin:/bin", **body["env"]})
+
+    @staticmethod
+    def _reply(proc: subprocess.Popen, stdin: str | None, timeout: float) -> dict:
+        try:
+            out, err = proc.communicate((stdin or "").encode(), timeout=timeout)
+            return {"stdout": out.decode(errors="replace"), "stderr": err.decode(errors="replace"),
+                    "exit_code": proc.returncode, "state": "exited"}
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            out, err = proc.communicate()
+            return {"stdout": out.decode(errors="replace"), "stderr": "", "exit_code": 124,
+                    "timed_out": True, "state": "exited"}
+
+    # rooms
+    def create(self, body):
+        self.created += 1
+        sid = f"room-{self.created}"
+        self.rooms[sid] = {"id": sid, "state": "running", "labels": dict(body.get("labels") or {}),
+                           "body": body}
+        self.calls.append(("create", body))
+        return {"id": sid, "state": "creating"}
+
+    def get(self, sid):
+        return self.rooms.get(sid)
+
+    def delete(self, sid):
+        self.calls.append(("delete", sid))
+        if sid in self.rooms:
+            self.rooms[sid]["state"] = "deleted"
+
+    def list(self, label):
+        key, _, value = label.partition("=")
+        return [r for r in self.rooms.values() if r["labels"].get(key) == value]
+
+    def set_labels(self, sid, labels):
+        self.calls.append(("labels", sid, labels))
+        self.rooms[sid]["labels"] = dict(labels)
+
+    def set_network(self, sid, network, allow=None):
+        self.calls.append(("network", sid, network, allow))
+
+    def wait_running(self, sid, timeout_s, poll_s=1.0):
+        return self.rooms[sid]
+
+    def ping(self):
+        return True
+
+    def put_file(self, sid, path, data):
+        Path(self._map(path)).write_bytes(data)
+
+    # execs
+    def exec(self, sid, body):
+        if self.rooms[sid]["state"] != "running":
+            raise CathedralError(409, "sandbox_not_running", "gone")
+        reply = self._reply(self._run(body, 0), body.get("stdin"), body["timeout_seconds"])
+        if self.stdout_override is not None:
+            reply["stdout"] = self.stdout_override
+        return reply
+
+    def start_exec(self, sid, body):
+        proc = self._run(body, 0)
+        exec_id = f"x{len(self.execs)}"
+        record = {"exec_id": exec_id, "state": "running"}
+        self.execs[exec_id] = record
+
+        def wait():
+            record.update(self._reply(proc, body.get("stdin"), body["timeout_seconds"]))
+
+        record["proc"], record["thread"] = proc, threading.Thread(target=wait, daemon=True)
+        record["thread"].start()
+        return {"exec_id": exec_id, "state": "running"}
+
+    def get_exec(self, sid, exec_id, wait_s=0):
+        record = self.execs[exec_id]
+        record["thread"].join(min(wait_s, 25))
+        return {k: v for k, v in record.items() if k not in ("proc", "thread")}
+
+    def kill_exec(self, sid, exec_id):
+        record = self.execs[exec_id]
+        os.killpg(record["proc"].pid, signal.SIGKILL)
+        record["thread"].join(5)
+        record["state"] = "killed"
+        return {k: v for k, v in record.items() if k not in ("proc", "thread")}
+
+
+class FakeCatalog:
+    def __init__(self):
+        self.ready_images = {IMAGE}
+
+    def images_ready(self, template):
+        return set(self.ready_images)
+
+    def usable(self, image, template):
+        return {"snapshot_id": "snap-1"} if image in self.ready_images else None
+
+    def ensure(self, image, template):
+        raise CathedralError(None, "no_snapshot", image)
+
+    def count(self):
+        return len(self.ready_images)
+
+
+class FakePool:
+    def __init__(self, api):
+        self.api = api
+        self.ready: list[str] = []
+
+    def take(self, image, template):
+        return self.ready.pop() if self.ready else None
+
+    def fork(self, image, template, *, labels, lifetime_s, timeout_s=None):
+        return self.api.create({"snapshot_id": "snap-1", "labels": labels})["id"]
+
+    def size(self):
+        return len(self.ready)
+
+    def drain(self):
+        pass
+
+    def refill(self, *a, **k):
+        pass
+
+
+@pytest.fixture
+def setup(tmp_path):
+    api = FakeCathedral(tmp_path)
+    settings = SimpleNamespace(
+        episode_images=[IMAGE], episode_customer_dir=None, state_dir=tmp_path / "state",
+        episode_helper_busybox=Path(BUSYBOX),
+        episode_helper_busybox_sha256=hashlib.sha256(Path(BUSYBOX).read_bytes()).hexdigest(),
+        cathedral_setuid_helper=tmp_path / "rq-setuid", cathedral_setuid_helper_sha256="0" * 64,
+        cathedral_template="sealed-2x4", cathedral_egress="none", cathedral_egress_allowlist=[],
+        cathedral_snapshot_parallel=2, cathedral_maintenance_s=3600, cathedral_pool_per_image=0,
+        episode_capacity=2, episode_fault_settle_s=0.0)
+    catalog, pool = FakeCatalog(), FakePool(api)
+    runtime = cr.CathedralBoxRuntime(settings, namespace="ns1", client=api, catalog=catalog, pool=pool)
+    (tmp_path / "wd").mkdir()
+    spec = BoxSpec(image=IMAGE, workdir=str(tmp_path / "wd"), env={"TASK": "t1"}, user=None,
+                   memory_bytes=4 * 1024**3, nano_cpus=2_000_000_000, pids=256,
+                   disk_bytes=1024**3, lifetime_s=600)
+    return api, runtime, pool, spec
+
+
+def _box(runtime, spec, box="box1"):
+    runtime.create(box, "ep-1", spec)
+    return box
+
+
+def test_exec_carries_binary_output_stderr_status_and_env(setup):
+    api, runtime, _, spec = setup
+    box = _box(runtime, spec)
+    result = runtime.exec(box, ["sh", "-c", "printf '\\377\\000ok'; echo e >&2; echo $TASK$X >&2; exit 5"],
+                          timeout_s=10, output_limit=100, env={"X": "x"})
+    assert result.stdout == b"\xff\x00ok"
+    assert result.stderr == b"e\nt1x\n"
+    assert (result.exit_code, result.timed_out, result.truncated) == (5, False, False)
+    calls = []
+    real = api.exec
+    api.exec = lambda sid, body: calls.append(body) or real(sid, body)
+    assert runtime.cpu_ns(box) >= 0 and calls == []  # read from the trailer, no extra exec
+
+
+def test_exec_binary_stdin_inline_and_uploaded(setup, monkeypatch):
+    api, runtime, _, spec = setup
+    box = _box(runtime, spec)
+    data = bytes(range(256)) * 10
+    assert runtime.exec(box, ["cat"], timeout_s=10, output_limit=10_000, stdin=data).stdout == data
+    monkeypatch.setattr(cr, "STDIN_INLINE", 16)
+    assert runtime.exec(box, ["cat"], timeout_s=10, output_limit=10_000, stdin=data).stdout == data
+    assert not list((api.root / "work").glob(".rq-in.*"))  # the upload is removed
+
+
+def test_output_limit_truncates(setup):
+    _, runtime, _, spec = setup
+    box = _box(runtime, spec)
+    result = runtime.exec(box, ["sh", "-c", "head -c 5000 /dev/zero"], timeout_s=10, output_limit=100)
+    assert len(result.stdout) == 100 and result.truncated
+
+
+def test_sync_timeout(setup):
+    _, runtime, _, spec = setup
+    box = _box(runtime, spec)
+    result = runtime.exec(box, ["sleep", "5"], timeout_s=1, output_limit=100)
+    assert result.timed_out and result.exit_code == -1
+
+
+def test_killable_sync_exec_calls_on_timeout_and_keeps_output(setup):
+    _, runtime, _, spec = setup
+    box = _box(runtime, spec)
+    marker = Path(spec.workdir) / "pid"
+    killed = []
+
+    def on_timeout():
+        killed.append(True)
+        subprocess.run(["sh", "-c", f"kill $(cat {marker})"], check=False)
+
+    result = runtime.exec(box, ["sh", "-c", f"echo before; echo $$ > {marker}; exec sleep 30"],
+                          timeout_s=1, output_limit=100, on_timeout=on_timeout, drain_s=2)
+    assert killed and result.timed_out and result.stdout == b"before\n"
+
+
+def test_detached_calls_outlive_one_exec(setup, monkeypatch):
+    api, runtime, _, spec = setup
+    box = _box(runtime, spec)
+    monkeypatch.setattr(cr, "SYNC_MAX_S", 0.5)
+    monkeypatch.setattr(cr, "WAIT_MAX_S", 0.3)
+    calls = []
+    real = api.exec
+    api.exec = lambda sid, body: calls.append(body) or real(sid, body)
+    result = runtime.exec(box, ["sh", "-c", "sleep 1; printf '\\377late'; echo e >&2; exit 4"],
+                          timeout_s=10, output_limit=100, stdin=b"x")
+    assert (result.stdout, result.stderr, result.exit_code, result.timed_out) == (
+        b"\xfflate", b"e\n", 4, False)
+    assert len(calls) >= 3  # one start, then waits
+    before = set(Path("/dev/shm").glob(".rq-x.*"))
+    fast = runtime.exec(box, ["cat"], timeout_s=10, output_limit=100, stdin=b"in\x00")
+    assert fast.stdout == b"in\x00" and set(Path("/dev/shm").glob(".rq-x.*")) == before
+    capped = runtime.exec(box, ["sh", "-c", "head -c 5000 /dev/zero; echo done >&2"],
+                          timeout_s=10, output_limit=100)
+    assert len(capped.stdout) == 100 and capped.truncated and capped.exit_code == 0
+
+
+def test_detached_timeout_kills_the_job(setup, monkeypatch):
+    _, runtime, _, spec = setup
+    box = _box(runtime, spec)
+    monkeypatch.setattr(cr, "SYNC_MAX_S", 0.5)
+    monkeypatch.setattr(cr, "WAIT_MAX_S", 0.3)
+    marker = Path(spec.workdir) / "pid"
+    slow = runtime.exec(box, ["sh", "-c", f"echo $$ > {marker}; echo early; exec sleep 30"],
+                        timeout_s=1, output_limit=100)
+    assert slow.timed_out and slow.exit_code == -1  # a hard kill may lose buffered output
+    pid = int(marker.read_text())
+    time.sleep(0.2)
+    assert not Path(f"/proc/{pid}").exists() or "Z" in Path(f"/proc/{pid}/stat").read_text().split(")")[-1][:3]
+
+
+def test_detached_on_timeout_then_drain(setup, monkeypatch):
+    _, runtime, _, spec = setup
+    box = _box(runtime, spec)
+    monkeypatch.setattr(cr, "WAIT_MAX_S", 0.3)
+    marker = Path(spec.workdir) / "pid2"
+    killed = []
+
+    def on_timeout():
+        killed.append(True)
+        subprocess.run(["sh", "-c", f"kill $(cat {marker})"], check=False)
+
+    result = runtime.exec(box, ["sh", "-c", f"echo before; echo $$ > {marker}; exec sleep 30"],
+                          timeout_s=1, output_limit=100, on_timeout=on_timeout, drain_s=2)
+    assert killed and result.timed_out and result.stdout == b"before\n"
+
+
+def test_missing_workdir_reads_like_the_runtime(setup):
+    _, runtime, _, spec = setup
+    box = _box(runtime, spec)
+    result = runtime.exec(box, ["true"], timeout_s=5, output_limit=100, workdir="/nonexistent-dir")
+    assert result.exit_code == 127 and result.stderr == cr.NOCWD
+
+
+def test_lost_output_is_the_box_on_a_live_room_and_ours_on_a_dead_one(setup):
+    api, runtime, _, spec = setup
+    box = _box(runtime, spec)
+    api.stdout_override = "garbage"
+    with pytest.raises(BoxFault):
+        runtime.exec(box, ["true"], timeout_s=5, output_limit=100)
+    api.rooms[runtime._rooms[box]["sandbox_id"]]["state"] = "failed"
+    api.stdout_override = None
+    with pytest.raises(InfraFault):
+        runtime.exec(box, ["true"], timeout_s=5, output_limit=100)
+
+
+def test_create_takes_a_pooled_fork_and_relabels_it(setup):
+    api, runtime, pool, spec = setup
+    pooled = api.create({"labels": {"rq-ns": "ns1", "rq-pool": "1"}})["id"]
+    pool.ready.append(pooled)
+    assert runtime.create("box9", "ep-9", spec) == pooled
+    assert ("labels", pooled, {"rq-ns": "ns1", "rq-box": "box9", "rq-ep": "ep-9"}) in api.calls
+    assert runtime.managed() == {"box9": "ep-9"}
+    assert runtime.box_user("box9") is not None
+
+
+def test_create_refuses_services_and_offline_only_gateways(setup):
+    _, runtime, _, spec = setup
+    from dataclasses import replace
+    with pytest.raises(Exception, match="services"):
+        runtime.create("b1", "e", replace(spec, services=(object(),)))
+    with pytest.raises(Exception, match="cathedral_egress"):
+        runtime.create("b2", "e", replace(spec, network="egress"))
+
+
+def test_create_failure_deletes_the_room(setup):
+    api, runtime, _, spec = setup
+    from dataclasses import replace
+    api.stdout_override = "garbage"  # the user lookup loses its output
+    with pytest.raises(InfraFault):
+        runtime.create("box1", "ep-1", replace(spec, user="nobody"))
+    runtime._workers.shutdown(wait=True)  # the delete runs in the background
+    assert any(call[0] == "delete" for call in api.calls)
+    assert runtime.status("box1") == "deleted"
+
+
+def test_root_and_numeric_users_cost_no_exec_and_the_first_exec_prepares_the_box(setup):
+    api, runtime, _, spec = setup
+    from dataclasses import replace
+    workdir = Path(spec.workdir) / "made-later"
+    calls = []
+    real = api.exec
+    api.exec = lambda sid, body: calls.append(body) or real(sid, body)
+    runtime.create("b1", "e", replace(spec, workdir=str(workdir)))
+    runtime.create("b2", "e", replace(spec, user="1000:1001"))
+    assert calls == [] and runtime.box_user("b1") == "0:0" and runtime.box_user("b2") == "1000:1001"
+    assert runtime.exec("b1", ["pwd"], timeout_s=5, output_limit=200,
+                        workdir=str(workdir)).stdout == f"{workdir}\n".encode()
+    assert Path(cr.TOOLS_DIR).is_dir() and "prepare" not in runtime._rooms["b1"]
+
+
+def test_named_user_lookup_runs_once_and_prepares_the_box(setup):
+    _, runtime, _, spec = setup
+    from dataclasses import replace
+    runtime.create("b1", "e", replace(spec, user="nobody"))
+    uid = subprocess.run(["id", "-u", "nobody"], capture_output=True, text=True).stdout.strip()
+    assert runtime.box_user("b1").startswith(uid + ":")
+    assert "prepare" not in runtime._rooms["b1"]
+
+
+def test_remove_and_status(setup):
+    api, runtime, _, spec = setup
+    box = _box(runtime, spec)
+    assert runtime.status(box) == "running"
+    runtime.remove(box)
+    assert runtime.status(box) == "deleted"
+    assert runtime.managed() == {}
+
+
+def test_records_survive_a_restart(setup):
+    api, runtime, pool, spec = setup
+    box = _box(runtime, spec)
+    again = cr.CathedralBoxRuntime(runtime.settings, namespace="ns1", client=api,
+                                   catalog=runtime.catalog, pool=pool)
+    again.restore_user(box, "0:0")
+    assert again.exec(box, ["sh", "-c", "echo $TASK"], timeout_s=5, output_limit=10).stdout == b"t1\n"
+
+
+def test_template_and_spend_cap():
+    assert template_for(2_000_000_000, 4 * 1024**3) == "sealed-2x4"
+    assert template_for(1_000_000_000, 3 * 1024**3) == "sealed-2x4"
+    assert template_for(8_000_000_000, 16 * 1024**3) == "sealed-8x16"
+    with pytest.raises(ValueError):
+        template_for(16_000_000_000, 1024**3)
+    assert float(spend_cap("sealed-2x4", 3600)) >= 0.01
+
+
+def test_client_retries_keyed_writes_and_reports_codes():
+    seen = []
+
+    def handler(request):
+        seen.append(request.headers.get("Idempotency-Key"))
+        if len(seen) == 1:
+            return httpx.Response(503, json={"error": "sold out"})
+        if request.url.path.endswith("/missing"):
+            return httpx.Response(404, json={})
+        return httpx.Response(422, json={"detail": {"error": "unknown_sealed_template"},
+                                         "public_message": "bad"})
+
+    client = CathedralClient("https://example.test", "k", retries=2,
+                             session=httpx.Client(transport=httpx.MockTransport(handler)))
+    time_sleep = time.sleep
+    try:
+        time.sleep = lambda s: None
+        with pytest.raises(CathedralError) as info:
+            client.create({"template": "x"})
+    finally:
+        time.sleep = time_sleep
+    assert info.value.code == "unknown_sealed_template" and not info.value.infra
+    assert seen[0] == seen[1]  # the retry reused the key
+
+
+def test_cpu_counts_from_the_first_exec(setup):
+    api, runtime, _, spec = setup
+    box = _box(runtime, spec)
+    calls = []
+    real = api.exec
+    api.exec = lambda sid, body: calls.append(body) or real(sid, body)
+    assert runtime.cpu_ns(box) == 0 and calls == []  # a fresh box used nothing: no exec
+    runtime.exec(box, ["sh", "-c", "i=0; while [ $i -lt 200000 ]; do i=$((i+1)); done"],
+                 timeout_s=30, output_limit=10)
+    used = runtime.cpu_ns(box)
+    assert 0 < used < 60 * 10**9  # the host's whole counter would be far larger
+    assert runtime._rooms[box]["cpu_base"] > 0
+
+
+def test_restore_root_clears_and_extracts_in_one_exec(setup):
+    import io
+    import tarfile
+    api, runtime, _, spec = setup
+    box = _box(runtime, spec)
+    root = Path(spec.workdir) / "state"
+    (root / "old").mkdir(parents=True)
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        info = tarfile.TarInfo("state/new.txt")
+        info.size = 2
+        tar.addfile(info, io.BytesIO(b"hi"))
+    calls = []
+    real = api.exec
+    api.exec = lambda sid, body: calls.append(body) or real(sid, body)
+    runtime.restore_root(box, str(root), buf.getvalue(), spec.workdir, timeout_s=lambda: 60)
+    assert len(calls) == 1 and not (root / "old").exists()
+    assert (root / "new.txt").read_bytes() == b"hi"
+    link = Path(spec.workdir) / "link"
+    link.symlink_to(root)
+    with pytest.raises(InfraFault, match="symlink"):
+        runtime.restore_root(box, str(link), buf.getvalue(), spec.workdir, timeout_s=lambda: 60)
