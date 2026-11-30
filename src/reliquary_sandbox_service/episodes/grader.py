@@ -410,7 +410,7 @@ class Grader:
         self._note_retries(episode_id, agent_box)
         if isinstance(state, GradeOutcome):
             return state
-        spec = dataclasses.replace(spec, workdir=task.effective_grading_workdir,
+        spec = dataclasses.replace(spec, image=task.effective_grading_image, workdir=task.effective_grading_workdir,
                                    user=task.effective_grading_user)
         reason = "no grading attempt"
         cleanup: list[str] = []

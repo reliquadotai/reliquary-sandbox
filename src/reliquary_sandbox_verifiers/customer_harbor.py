@@ -30,6 +30,10 @@ left) carries the agent's whole filesystem instead, as reliquary-environments' T
 
 Trust there is Harbor's same-box grading: the agent's files land as root over the whole filesystem.
 
+A separate task whose verifier is an image of its own (`verifier_image`, Harbor's `[verifier].environment` or
+`tests/Dockerfile`) grades in a box of that image (`SandboxTask.grading_image`), at `verifier_workdir` when
+declared; the agent's image never runs there.
+
 No code of the version runs outside its boxes, and none of ours runs in them but shell commands of the image's
 own tools (`sh`, `bash`, `tar`, and for a shared task `find`, `sort`, `comm`, `gzip`, `xargs`). A root may not cover `/tests` or `/logs/verifier`: the agent's state never reaches the files grading reads.
 """
@@ -241,6 +245,18 @@ def task_from_harbor(declared: dict, *, defaults: BridgeDefaults = BridgeDefault
     if shared not in ("separate", "shared"):
         raise TaskDeclarationError("verifier_mode is separate or shared")
     shared = shared == "shared"
+    verifier_image = None
+    if declared.get("verifier_image") is not None:
+        if shared:
+            raise TaskDeclarationError("a shared task grades in the agent's own image")
+        try:
+            verifier_image = CustomerVersions.task_image(declared, "verifier_image")
+        except CustomerVersionError as exc:
+            raise TaskDeclarationError(str(exc)) from None
+    verifier_workdir = declared.get("verifier_workdir")
+    if verifier_workdir is not None and (verifier_image is None or not isinstance(verifier_workdir, str)
+                                         or not verifier_workdir.startswith("/")):
+        raise TaskDeclarationError("verifier_workdir is an absolute path of a verifier image")
     if not isinstance(collect, list) or not all(isinstance(c, str) and c for c in collect):
         raise TaskDeclarationError("collect is a list of shell commands")
     try:
@@ -339,4 +355,5 @@ def task_from_harbor(declared: dict, *, defaults: BridgeDefaults = BridgeDefault
 
     return SandboxTask(image=image, workdir=workdir, tools=tuple(tools), prepare=prepare, extract=extract,
                        grade=grade, env=env, max_state_bytes=max_state_bytes, prepare_timeout_s=setup_s,
-                       grading_timeout_s=scoring_s, limits=limits, content_sha256=content, network=network)
+                       grading_timeout_s=scoring_s, limits=limits, content_sha256=content, network=network,
+                       grading_image=verifier_image, grading_workdir=verifier_workdir)

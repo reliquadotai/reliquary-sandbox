@@ -297,6 +297,9 @@ class SandboxTask:
     does `rm -rf /app` then execs there, so such tasks need `/`."""
     grading_user: str | None = None
     """Exec user of the grading box; None = `user`."""
+    grading_image: str | None = None
+    """Image of the grading box, pinned by digest; None = `image`. A task whose verifier is an image of its own
+    (Harbor's separate verifier with `[verifier].environment`): the grading box never runs the agent's image."""
     publish_state: bool = False
     """Return the extracted state to the miner at finish (SWE: the diff it submits)."""
     limits: TaskLimits = field(default_factory=TaskLimits)
@@ -334,6 +337,8 @@ class SandboxTask:
             raise ValueError("the workdir must be absolute")
         if self.grading_workdir is not None and not self.grading_workdir.startswith("/"):
             raise ValueError("the grading workdir must be absolute")
+        if self.grading_image is not None and not IMAGE_DIGEST.fullmatch(self.grading_image):
+            raise ValueError("a grading image must be pinned by digest")
         if not self.tools or not set(self.tools) <= TOOLS:
             raise ValueError(f"tools must be a non-empty subset of {sorted(TOOLS)}")
         if self.max_state_bytes <= 0 or self.prepare_timeout_s <= 0 or self.grading_timeout_s <= 0:
@@ -346,6 +351,16 @@ class SandboxTask:
     @property
     def effective_grading_user(self) -> str | None:
         return self.user if self.grading_user is None else self.grading_user
+
+    @property
+    def effective_grading_image(self) -> str:
+        return self.image if self.grading_image is None else self.grading_image
+
+    @property
+    def images(self) -> tuple[str, ...]:
+        """Every image the task's boxes run: the agent's, the grading box's when it is another, the services'."""
+        extra = () if self.grading_image in (None, self.image) else (self.grading_image,)
+        return (self.image, *extra, *(svc.image for svc in self.services))
 
 
 SandboxTaskFactory = Callable[[str, int], SandboxTask]

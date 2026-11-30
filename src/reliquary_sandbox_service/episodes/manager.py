@@ -454,7 +454,7 @@ class EpisodeManager:
             raise self._refuse_signed(claims, digest, token, 422,
                                       "the token's image is not this task's image", "task_refused")
         approved = approved_episode_images(self.settings)
-        if task.image not in approved or any(svc.image not in approved for svc in task.services):
+        if any(image not in approved for image in task.images):
             raise self._refuse_signed(claims, digest, token, 422, "image not approved on this machine",
                                       "task_refused")
         if (task.network is not None
@@ -471,8 +471,7 @@ class EpisodeManager:
             raise self._refuse_signed(
                 claims, digest, token, 422,
                 f"session budgets are below the task's needs: {', '.join(short)}", "task_refused")
-        if not all(self.boxes.image_present(image)    # set lookups in the image inventory
-                   for image in (task.image, *(svc.image for svc in task.services))):
+        if not all(self.boxes.image_present(image) for image in task.images):  # set lookups in the inventory
             raise self._refuse_signed(claims, digest, token, 409, "image not present on this machine",
                                       "task_refused")
         accounted = resources_enabled(self.settings)

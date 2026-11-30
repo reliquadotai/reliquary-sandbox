@@ -255,6 +255,32 @@ def test_a_shared_state_that_cannot_travel_grades_zero(behaviour, fact):
         assert fact in outcome.facts
 
 
+VERIFIER = "registry.reliqua.ai/harbor/tb3/fix-bug-verifier@sha256:" + "e" * 64
+
+
+def test_a_verifier_image_of_its_own_grades_the_pristine_box_and_never_the_agents_image():
+    decl = declared(verifier_image=VERIFIER, verifier_workdir="/grade")
+    episode = Episode(decl=decl)
+    episode.boxes.images.append(VERIFIER)
+    assert episode.task.images == (IMAGE, VERIFIER)
+    episode.agent_writes("/app/out/state", b"fixed\n")
+    outcome = episode.grade()
+    assert (outcome.status, outcome.reward) == ("graded", 1.0), outcome
+    assert (episode.boxes.specs[G0].image, episode.boxes.specs[G0].workdir) == (VERIFIER, "/grade")
+    assert CustomerVersions.task_images(decl) == [IMAGE, VERIFIER]
+
+
+@pytest.mark.parametrize("change, message", [
+    ({"verifier_image": VERIFIER, "verifier_mode": "shared"}, "agent's own image"),
+    ({"verifier_image": "docker.io/x/v@sha256:" + "e" * 64}, "verifier_image is not one of our"),
+    ({"verifier_workdir": "/grade"}, "verifier_workdir"),
+    ({"verifier_image": VERIFIER, "verifier_workdir": "grade"}, "verifier_workdir"),
+])
+def test_a_verifier_image_declaration_that_cannot_be_served_is_refused(change, message):
+    with pytest.raises(TaskDeclarationError, match=message):
+        task_from_harbor(declared(**change))
+
+
 def test_a_task_is_offline_unless_its_declaration_carries_a_network_plan():
     assert task_from_harbor(declared()).network is None
     task = task_from_harbor(declared(network={"profile": "packages", "agent": True, "grading": False}))

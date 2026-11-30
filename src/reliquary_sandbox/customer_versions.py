@@ -58,11 +58,19 @@ class CustomerVersions:
         return image
 
     @staticmethod
-    def task_image(declared: dict) -> str:
-        image = declared.get("image") if isinstance(declared, dict) else None
+    def task_image(declared: dict, field: str = "image") -> str:
+        image = declared.get(field) if isinstance(declared, dict) else None
         if not isinstance(image, str) or not image.startswith(HARBOR_IMAGE_PREFIX) or not _DIGEST.fullmatch(image):
-            raise CustomerVersionError("a Harbor task's image is not one of our mirrored task images")
+            raise CustomerVersionError(f"a Harbor task's {field} is not one of our mirrored task images")
         return image
+
+    @classmethod
+    def task_images(cls, declared: dict) -> list[str]:
+        """A Harbor task's images: its own, and its verifier's when it has one."""
+        images = [cls.task_image(declared)]
+        if isinstance(declared, dict) and declared.get("verifier_image") is not None:
+            images.append(cls.task_image(declared, "verifier_image"))
+        return images
 
     def load(self, version: str) -> tuple[str | None, list[dict]]:
         """The version's image (None for a Harbor version) and its declarations; a session's task index is a
@@ -102,7 +110,7 @@ class CustomerVersions:
                     continue
                 version = f"{record.get('account')}/{record.get('name')}@{record.get('sha256')}"
                 image, tasks = self.load(version)
-                found.update([image] if image else (self.task_image(t) for t in tasks))
+                found.update([image] if image else (i for t in tasks for i in self.task_images(t)))
             except (OSError, ValueError, CustomerVersionError):
                 continue
         return sorted(found)
