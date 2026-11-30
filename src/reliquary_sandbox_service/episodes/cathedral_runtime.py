@@ -26,7 +26,6 @@ from typing import Any, Callable
 from ..settings import approved_episode_images
 from ..task_runtime import (
     HELPER,
-    MAKE_TOOLS_DIR,
     MIN_HELPER_VERSION,
     TOOLS_DIR,
     BoxFault,
@@ -47,9 +46,9 @@ _log = logging.getLogger(__name__)
 
 SETUID = HELPER_DIR + "/rq-setuid"
 SYNC_MAX_S = 40.0
-"""Longest call sent as a sync exec (Cathedral waits 45 s); longer ones run in the background."""
-SYNC_SLACK_S = 4.0
-"""Margin between our deadline (plus drain) and Cathedral's on a killable sync exec."""
+"""Longest plain call sent as one sync exec (Cathedral waits 45 s)."""
+WAIT_MAX_S = 35.0
+"""Longest wait of one exec on a detached call; longer calls wait again in further execs."""
 STDIN_INLINE = 900_000
 """Base64 characters sent inline as the exec's stdin (Cathedral takes 1 MiB of text); larger
 input is uploaded to /work first."""
@@ -57,15 +56,22 @@ CLK_TCK = 100
 NOCWD = b"OCI runtime exec failed: failed to find initial working directory\n"
 _NO_DOCKER = object()
 
+# A new box's tools directory and workdir are made by its first exec, as root ($6 / $7).
+PREPARE = (r"""
+if [ "$p" != - ]; then $B mkdir -p -m 1777 @T@ && $B chmod 1777 @T@ && $B mkdir -p -- "$p" \
+  || { printf 'RQX-PREP'; exit 0; }; fi
+if [ "$w" != - ] && ! cd -- "$w" 2>/dev/null; then printf 'RQX-NOCWD'; exit 0; fi
+""").replace("@T@", TOOLS_DIR)
 # $1 nonce, $2 uid ("-": stay root), $3 gid, $4 workdir ("-": /), $5 stdin ("-" none,
-# "@" base64 on our stdin, else a staged file), then the command. The command's stdout
-# and stderr come back base64 between markers the command cannot forge (its own output is
-# encoded), with its exit status and the room's busy CPU jiffies.
+# "@" base64 on our stdin, else a staged file), $6 the workdir to prepare ("-": none), then
+# the command. The command's stdout and stderr come back base64 between markers the command
+# cannot forge (its own output is encoded), with its exit status and the room's busy CPU
+# jiffies.
 EXEC_WRAP = _script(r"""
-t=/dev/shm/.rq-x.$1; u=$2; g=$3; w=$4; i=$5; shift 5
+t=/dev/shm/.rq-x.$1; u=$2; g=$3; w=$4; i=$5; p=$6; shift 6
 B=@B@
 run() { if [ "$u" = - ]; then "$@"; else @S@ "$u" "$g" "$@"; fi; }
-if [ "$w" != - ] && ! cd -- "$w" 2>/dev/null; then printf 'RQX-NOCWD'; exit 0; fi
+""" + PREPARE + r"""
 { case $i in
     -) run "$@" </dev/null 2>"$t.e" ;;
     @) $B base64 -d | run "$@" 2>"$t.e" ;;
@@ -93,7 +99,59 @@ STOP_PROCESSES = _script(
     'read -r s < "$d/stat" 2>/dev/null || continue; set -- ${s##*) }; [ "$1" = Z ] && continue; '
     '$B kill -s KILL "$p" 2>/dev/null && killed=1; done; '
     '[ "$killed" = 0 ] && exit 0; $B sleep 0.05; done; exit 3')
+# A call that may outlive one exec runs detached: DETACH_WRAP starts JOB in its own session
+# (it survives the exec), then waits for it like WAIT_JOB, which later execs repeat. JOB
+# writes the encoded stdout, at most $5 bytes of each stream, and publishes the status last.
+JOB = _script(r"""
+t=$1; u=$2; g=$3; i=$4; n=$5; shift 5
+B=@B@
+run() { if [ "$u" = - ]; then "$@"; else @S@ "$u" "$g" "$@"; fi; }
+$B mkfifo "$t.f" || exit 1
+( $B head -c "$n" > "$t.e"; $B cat > /dev/null ) < "$t.f" &
+{ run "$@" < "$i" 2> "$t.f"; echo $? > "$t.c"; } | { $B head -c "$n"; $B cat > /dev/null; } \
+  | $B base64 -w 0 > "$t.o"
+wait
+$B mv "$t.c" "$t.s"
+""".replace("@S@", SETUID))
+# Wait up to $k tenths of a second for the job; print RQX-WAIT if it still runs, else its
+# output and trailer (status 137 when the job was killed before it finished).
+_WAIT = r"""
+q=$($B cat "$t.p" 2>/dev/null)
+alive() { [ -n "$q" ] && read -r x < "/proc/$q/stat" 2>/dev/null && set -- ${x##*) } \
+  && [ "$1" != Z ]; }
+while [ ! -f "$t.s" ] && [ "$k" -gt 0 ] && alive; do $B sleep 0.1; k=$((k - 1)); done
+if [ -f "$t.s" ]; then read -r s < "$t.s"; elif alive; then printf 'RQX-WAIT'; exit 0; else s=137; fi
+$B cat "$t.o" 2>/dev/null
+printf '\nRQX-ERR '; $B base64 -w 0 "$t.e" 2>/dev/null
+read -r _ us ni sy _ _ irq sirq st _ < /proc/stat
+printf '\nRQX-END %s %s\n' "$s" $((us + ni + sy + irq + sirq + st))
+$B rm -f "$t.o" "$t.e" "$t.c" "$t.s" "$t.f" "$t.p" "$t.i"
+case $i in /work/.rq-in.*) $B rm -f "$i" ;; esac
+"""
+# $1 JOB, $2 nonce, $3 uid, $4 gid, $5 workdir, $6 stdin, $7 workdir to prepare, $8 byte cap,
+# $9 wait (tenths), then the command.
+DETACH_WRAP = _script(r"""
+J=$1; t=/dev/shm/.rq-x.$2; u=$3; g=$4; w=$5; i=$6; p=$7; n=$8; k=$9; shift 9
+B=@B@
+""" + PREPARE + r"""
+case $i in -) i=/dev/null ;; @) $B base64 -d > "$t.i" || exit 1; i=$t.i ;; esac
+$B setsid $B sh -c "$J" job "$t" "$u" "$g" "$i" "$n" "$@" < /dev/null > /dev/null 2>&1 &
+echo $! > "$t.p"
+""" + _WAIT)
+# $1 nonce, $2 wait (tenths), $3 the staged stdin file ("-": none).
+WAIT_JOB = _script(r"""
+t=/dev/shm/.rq-x.$1; k=$2; i=$3
+B=@B@
+""" + _WAIT)
+KILL_JOB = _script(r"""
+B=@B@; q=$($B cat "/dev/shm/.rq-x.$1.p" 2>/dev/null)
+[ -n "$q" ] && { $B kill -s KILL -- "-$q" 2>/dev/null || $B kill -s KILL "$q" 2>/dev/null; }; exit 0
+""")
 _END = re.compile(r"\nRQX-ERR ([A-Za-z0-9+/=]*)\nRQX-END (-?\d+) (\d+)\n?\Z")
+
+
+def _waiting(reply: dict[str, Any]) -> bool:
+    return (reply.get("stdout") or "").startswith("RQX-WAIT")
 
 
 def _b64(text: str) -> bytes:
@@ -280,15 +338,11 @@ class CathedralBoxRuntime(TaskBoxRuntime):
         with self._state_lock:
             self._rooms[box_id] = {"sandbox_id": sandbox_id, "env": dict(spec.env),
                                    "workdir": spec.workdir, "user": spec.user,
-                                   "episode": episode_id}
+                                   "episode": episode_id, "prepare": spec.workdir}
             self._save()
         try:
-            made = self.exec(box_id, [HELPER, "sh", "-c", MAKE_TOOLS_DIR + ' && @B@ mkdir -p -- "$2"'
-                                      .replace("@B@", HELPER), "mk", TOOLS_DIR, spec.workdir],
-                             timeout_s=30, output_limit=4096, user="0", workdir="/")
-            if made.exit_code != 0 or made.timed_out:
-                raise InfraFault("The task box could not prepare its tools directory")
-            self._box_users[box_id] = (spec.user, self._resolve_user(box_id, spec.user))
+            uid, gid = self._ids(box_id, self._rooms[box_id], spec.user)
+            self._box_users[box_id] = (spec.user, "0:0" if uid == "-" else f"{uid}:{gid}")
         except Exception as exc:
             self.remove(box_id)
             if isinstance(exc, InfraFault):
@@ -317,21 +371,36 @@ class CathedralBoxRuntime(TaskBoxRuntime):
         return {"running": "running", "creating": "created"}.get(state, "exited")
 
     def remove(self, box_id: str) -> None:
+        """Forget the box now and delete its room in the background (a delete takes 1-2 s).
+        A delete that fails puts the record back, so the reaper's next pass retries."""
         with self._state_lock:
             record = self._rooms.pop(box_id, None)
             self._save()
-        if record is not None:
+        if record is None:
             try:
-                self.api.delete(record["sandbox_id"])
+                rooms = self.api.list(f"{self.BOX}={box_id}")
             except CathedralError as exc:
-                with self._state_lock:  # kept so the reaper's next pass retries
-                    self._rooms[box_id] = record
-                    self._save()
-                raise InfraFault("The box could not be deleted") from exc
+                raise InfraFault("Cathedral is unreachable") from exc
+            for room in rooms:
+                if ((room.get("labels") or {}).get(self.NS) == self.namespace
+                        and room.get("state") not in ("deleted", "deleting")):
+                    self._workers.submit(self._delete_later, box_id, {"sandbox_id": room["id"]})
+        else:
+            self._workers.submit(self._delete_later, box_id, record)
         self._cpu_last.pop(box_id, None)
         self._cpu_at.pop(box_id, None)
         self._box_users.pop(box_id, None)
         self._helper_retries.pop(box_id, None)
+
+    def _delete_later(self, box_id: str, record: dict[str, Any]) -> None:
+        try:
+            self.api.delete(record["sandbox_id"])
+        except CathedralError:
+            _log.warning("box %s: room %s not deleted (the reaper retries)", box_id,
+                         record["sandbox_id"])
+            with self._state_lock:
+                self._rooms.setdefault(box_id, record)
+                self._save()
 
     def managed(self) -> dict[str, str]:
         rooms = self.api.list(f"{self.NS}={self.namespace}")
@@ -403,6 +472,8 @@ class CathedralBoxRuntime(TaskBoxRuntime):
         result = self.exec(box_id, [HELPER, "sh", "-c", '@B@ id -u "$1" && @B@ id -g "$1"'
                                     .replace("@B@", HELPER), "ids", user],
                            timeout_s=15, output_limit=1024, user="0", workdir="/")
+        if result.exit_code == 127 and result.stderr == NOCWD:
+            raise InfraFault("The task box could not prepare its workdir")
         lines = result.stdout.decode(errors="replace").split()
         if result.exit_code != 0 or len(lines) != 2 or not all(x.isdigit() for x in lines):
             raise InfraFault(f"The box user {user!r} does not exist in the image")
@@ -419,86 +490,79 @@ class CathedralBoxRuntime(TaskBoxRuntime):
         sandbox_id = record["sandbox_id"]
         uid, gid = self._ids(box_id, record, user)
         nonce = secrets.token_hex(8)
+        prepare = record.get("prepare") or "-"
         mode, inline = "-", None
         try:
             if stdin is not None:
                 encoded = base64.b64encode(stdin).decode()
                 if len(encoded) <= STDIN_INLINE:
                     mode, inline = "@", encoded
-                else:  # one Files API upload (raw bytes, /work only), removed by EXEC_WRAP
+                else:  # one Files API upload (raw bytes, /work only), removed after the call
                     mode = f"/work/.rq-in.{nonce}"
                     self.api.put_file(sandbox_id, mode, stdin)
-            body: dict[str, Any] = {
-                "command": [HELPER, "sh", "-c", EXEC_WRAP, "rqx", nonce, uid, gid,
-                            workdir or "-", mode, *argv],
-                "env": {**record.get("env", {}), **(env or {})}}
-            if inline is not None:
-                body["stdin"] = inline
+            env_all = {**record.get("env", {}), **(env or {})}
             if timeout_s <= SYNC_MAX_S and on_timeout is None:
-                body["timeout_seconds"] = max(1, math.ceil(timeout_s))
+                body: dict[str, Any] = {
+                    "command": [HELPER, "sh", "-c", EXEC_WRAP, "rqx", nonce, uid, gid,
+                                workdir or "-", mode, prepare, *argv],
+                    "env": env_all, "timeout_seconds": max(1, math.ceil(timeout_s))}
+                if inline is not None:
+                    body["stdin"] = inline
                 reply = self.api.exec(sandbox_id, body)
-                return self._result(box_id, reply, output_limit, bool(reply.get("timed_out")))
-            if on_timeout is not None and timeout_s + drain_s + SYNC_SLACK_S <= SYNC_MAX_S:
-                return self._sync_killable(box_id, sandbox_id, body, timeout_s, output_limit,
-                                           on_timeout, drain_s)
-            return self._background(box_id, sandbox_id, body, timeout_s, output_limit,
-                                    on_timeout, drain_s)
+                timed_out = bool(reply.get("timed_out"))
+            else:
+                reply, timed_out = self._detached(
+                    sandbox_id, nonce, mode, timeout_s, on_timeout, drain_s, env_all, inline,
+                    [JOB, nonce, uid, gid, workdir or "-", mode, prepare, str(output_limit + 1)],
+                    argv)
+            if prepare != "-" and not (reply.get("stdout") or "").startswith("RQX-PREP"):
+                with self._state_lock:
+                    if box_id in self._rooms:
+                        self._rooms[box_id].pop("prepare", None)
+                        self._save()
+            return self._result(box_id, reply, output_limit, timed_out)
         except CathedralError as exc:
             raise self.classify_failure(box_id, "Box execution failed", exc) from exc
 
-    def _sync_killable(self, box_id: str, sandbox_id: str, body: dict[str, Any], timeout_s: float,
-                       output_limit: int, on_timeout: Callable[[], None],
-                       drain_s: float) -> ExecResult:
-        """One sync exec (one round trip) whose Cathedral timeout leaves room for ours: at our
-        deadline `on_timeout` stops the command, so the exec returns with what it printed."""
-        body["timeout_seconds"] = math.ceil(timeout_s + drain_s + SYNC_SLACK_S)
-        outcome: dict[str, Any] = {}
-
-        def call() -> None:
-            try:
-                outcome["reply"] = self.api.exec(sandbox_id, body)
-            except BaseException as exc:  # handed to the caller's thread
-                outcome["error"] = exc
-
-        worker = threading.Thread(target=call, name="cathedral-exec", daemon=True)
-        worker.start()
-        worker.join(timeout_s)
-        timed_out = worker.is_alive()
-        if timed_out:
-            on_timeout()
-            worker.join(drain_s + SYNC_SLACK_S)
-            if worker.is_alive():
-                return ExecResult(b"", b"", -1, True, False)
-        if "error" in outcome:
-            raise outcome["error"]
-        reply = outcome["reply"]
-        return self._result(box_id, reply, output_limit, timed_out or bool(reply.get("timed_out")))
-
-    def _background(self, box_id: str, sandbox_id: str, body: dict[str, Any], timeout_s: float,
-                    output_limit: int, on_timeout: Callable[[], None] | None,
-                    drain_s: float) -> ExecResult:
-        body["timeout_seconds"] = int(min(14_400, math.ceil(timeout_s + drain_s + 30)))
-        started = self.api.start_exec(sandbox_id, body)
-        exec_id = started["exec_id"]
+    def _detached(self, sandbox_id: str, nonce: str, mode: str, timeout_s: float,
+                  on_timeout: Callable[[], None] | None, drain_s: float, env: dict[str, str],
+                  inline: str | None, head: list[str], argv: list[str]) -> tuple[dict, bool]:
+        """A call that may outlive one exec, or must be stoppable: one exec starts it detached
+        and waits up to WAIT_MAX_S, later ones wait again. At our deadline `on_timeout` stops
+        it, the drain is waited for, then the job is killed. Most calls take one exec."""
         deadline = time.monotonic() + timeout_s
-        reply = started
-        while reply.get("state") == "running":
-            left = deadline - time.monotonic()
-            if left <= 0:
-                break
-            reply = self.api.get_exec(sandbox_id, exec_id, wait_s=left)
-        if reply.get("state") != "running":
-            return self._result(box_id, reply, output_limit, False)
-        try:
-            if on_timeout is not None:
-                on_timeout()
-                end = time.monotonic() + drain_s
-                while reply.get("state") == "running" and time.monotonic() < end:
-                    reply = self.api.get_exec(sandbox_id, exec_id, wait_s=end - time.monotonic())
-        finally:
-            if reply.get("state") == "running":
-                reply = self.api.kill_exec(sandbox_id, exec_id) or reply
-        return self._result(box_id, reply, output_limit, True)
+
+        def tenths(seconds: float) -> int:
+            return max(1, math.ceil(min(seconds, WAIT_MAX_S) * 10))
+
+        def sync(command: list[str], wait: int, stdin: str | None = None) -> dict[str, Any]:
+            body: dict[str, Any] = {"command": [HELPER, "sh", "-c", *command], "env": env,
+                                    "timeout_seconds": math.ceil(wait / 10) + 8}
+            if stdin is not None:
+                body["stdin"] = stdin
+            return self.api.exec(sandbox_id, body)
+
+        def again(seconds: float) -> dict[str, Any]:
+            return sync([WAIT_JOB, "rqw", nonce, mode], tenths(seconds))
+
+        reply = sync([DETACH_WRAP, "rqd", *head, str(tenths(timeout_s)), *argv],
+                     tenths(timeout_s), inline)
+        while _waiting(reply) and time.monotonic() < deadline:
+            reply = again(deadline - time.monotonic())
+        if not _waiting(reply):
+            return reply, False
+        if on_timeout is not None:
+            on_timeout()
+            end = time.monotonic() + drain_s
+            reply = again(max(0.1, drain_s))
+            while _waiting(reply) and time.monotonic() < end:
+                reply = again(end - time.monotonic())
+        if _waiting(reply):
+            sync([KILL_JOB, "rqk", nonce], 1)
+            reply = again(3)
+        if _waiting(reply):
+            return {"stdout": "RQX-WAIT"}, True
+        return reply, True
 
     def _result(self, box_id: str, reply: dict[str, Any], output_limit: int,
                 timed_out: bool) -> ExecResult:
@@ -506,6 +570,10 @@ class CathedralBoxRuntime(TaskBoxRuntime):
         if out is None and reply.get("output_evicted"):
             raise self.classify_failure(box_id, "Box execution failed: the output was evicted")
         out = out or ""
+        if out.startswith("RQX-PREP"):
+            raise InfraFault("The task box could not prepare its tools directory")
+        if out.startswith("RQX-WAIT"):  # a job that could not be killed
+            return ExecResult(b"", b"", -1, True, False)
         if out.startswith("RQX-NOCWD"):
             return ExecResult(b"", NOCWD, 127, False, False)
         found = _END.search(out)

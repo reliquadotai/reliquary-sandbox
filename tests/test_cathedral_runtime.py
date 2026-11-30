@@ -248,14 +248,55 @@ def test_killable_sync_exec_calls_on_timeout_and_keeps_output(setup):
     assert killed and result.timed_out and result.stdout == b"before\n"
 
 
-def test_background_exec_for_long_calls(setup, monkeypatch):
+def test_detached_calls_outlive_one_exec(setup, monkeypatch):
+    api, runtime, _, spec = setup
+    box = _box(runtime, spec)
+    monkeypatch.setattr(cr, "SYNC_MAX_S", 0.5)
+    monkeypatch.setattr(cr, "WAIT_MAX_S", 0.3)
+    calls = []
+    real = api.exec
+    api.exec = lambda sid, body: calls.append(body) or real(sid, body)
+    result = runtime.exec(box, ["sh", "-c", "sleep 1; printf '\\377late'; echo e >&2; exit 4"],
+                          timeout_s=10, output_limit=100, stdin=b"x")
+    assert (result.stdout, result.stderr, result.exit_code, result.timed_out) == (
+        b"\xfflate", b"e\n", 4, False)
+    assert len(calls) >= 3  # one start, then waits
+    before = set(Path("/dev/shm").glob(".rq-x.*"))
+    fast = runtime.exec(box, ["cat"], timeout_s=10, output_limit=100, stdin=b"in\x00")
+    assert fast.stdout == b"in\x00" and set(Path("/dev/shm").glob(".rq-x.*")) == before
+    capped = runtime.exec(box, ["sh", "-c", "head -c 5000 /dev/zero; echo done >&2"],
+                          timeout_s=10, output_limit=100)
+    assert len(capped.stdout) == 100 and capped.truncated and capped.exit_code == 0
+
+
+def test_detached_timeout_kills_the_job(setup, monkeypatch):
     _, runtime, _, spec = setup
     box = _box(runtime, spec)
     monkeypatch.setattr(cr, "SYNC_MAX_S", 0.5)
-    result = runtime.exec(box, ["sh", "-c", "sleep 1; echo late"], timeout_s=10, output_limit=100)
-    assert (result.stdout, result.exit_code, result.timed_out) == (b"late\n", 0, False)
-    slow = runtime.exec(box, ["sh", "-c", "echo early; sleep 30"], timeout_s=1, output_limit=100)
-    assert slow.timed_out and slow.exit_code == -1
+    monkeypatch.setattr(cr, "WAIT_MAX_S", 0.3)
+    marker = Path(spec.workdir) / "pid"
+    slow = runtime.exec(box, ["sh", "-c", f"echo $$ > {marker}; echo early; exec sleep 30"],
+                        timeout_s=1, output_limit=100)
+    assert slow.timed_out and slow.exit_code == -1  # a hard kill may lose buffered output
+    pid = int(marker.read_text())
+    time.sleep(0.2)
+    assert not Path(f"/proc/{pid}").exists() or "Z" in Path(f"/proc/{pid}/stat").read_text().split(")")[-1][:3]
+
+
+def test_detached_on_timeout_then_drain(setup, monkeypatch):
+    _, runtime, _, spec = setup
+    box = _box(runtime, spec)
+    monkeypatch.setattr(cr, "WAIT_MAX_S", 0.3)
+    marker = Path(spec.workdir) / "pid2"
+    killed = []
+
+    def on_timeout():
+        killed.append(True)
+        subprocess.run(["sh", "-c", f"kill $(cat {marker})"], check=False)
+
+    result = runtime.exec(box, ["sh", "-c", f"echo before; echo $$ > {marker}; exec sleep 30"],
+                          timeout_s=1, output_limit=100, on_timeout=on_timeout, drain_s=2)
+    assert killed and result.timed_out and result.stdout == b"before\n"
 
 
 def test_missing_workdir_reads_like_the_runtime(setup):
@@ -298,11 +339,37 @@ def test_create_refuses_services_and_offline_only_gateways(setup):
 
 def test_create_failure_deletes_the_room(setup):
     api, runtime, _, spec = setup
-    api.stdout_override = "garbage"  # the tools directory step loses its output
+    from dataclasses import replace
+    api.stdout_override = "garbage"  # the user lookup loses its output
     with pytest.raises(InfraFault):
-        runtime.create("box1", "ep-1", spec)
+        runtime.create("box1", "ep-1", replace(spec, user="nobody"))
+    runtime._workers.shutdown(wait=True)  # the delete runs in the background
     assert any(call[0] == "delete" for call in api.calls)
     assert runtime.status("box1") == "deleted"
+
+
+def test_root_and_numeric_users_cost_no_exec_and_the_first_exec_prepares_the_box(setup):
+    api, runtime, _, spec = setup
+    from dataclasses import replace
+    workdir = Path(spec.workdir) / "made-later"
+    calls = []
+    real = api.exec
+    api.exec = lambda sid, body: calls.append(body) or real(sid, body)
+    runtime.create("b1", "e", replace(spec, workdir=str(workdir)))
+    runtime.create("b2", "e", replace(spec, user="1000:1001"))
+    assert calls == [] and runtime.box_user("b1") == "0:0" and runtime.box_user("b2") == "1000:1001"
+    assert runtime.exec("b1", ["pwd"], timeout_s=5, output_limit=200,
+                        workdir=str(workdir)).stdout == f"{workdir}\n".encode()
+    assert Path(cr.TOOLS_DIR).is_dir() and "prepare" not in runtime._rooms["b1"]
+
+
+def test_named_user_lookup_runs_once_and_prepares_the_box(setup):
+    _, runtime, _, spec = setup
+    from dataclasses import replace
+    runtime.create("b1", "e", replace(spec, user="nobody"))
+    uid = subprocess.run(["id", "-u", "nobody"], capture_output=True, text=True).stdout.strip()
+    assert runtime.box_user("b1").startswith(uid + ":")
+    assert "prepare" not in runtime._rooms["b1"]
 
 
 def test_remove_and_status(setup):
