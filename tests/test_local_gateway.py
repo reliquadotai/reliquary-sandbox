@@ -50,6 +50,7 @@ def test_default_budgets_meet_the_task_limits():
     assert limits.shortfall(default_budgets(limits)) == []
     long = TaskLimits(cpus=2.0, wall_s=14400)
     assert default_budgets(long).cpu_s == 28800 and default_budgets(limits).cpu_s == 3600
+    assert default_budgets().max_calls == 512  # a gateway's own cap: a long scripted reference waits in many calls
 
 
 # -- fix round 1: key files, cleanup of real boxes --------------------------------

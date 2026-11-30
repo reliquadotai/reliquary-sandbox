@@ -59,7 +59,7 @@ MACHINE_ID = "local-gateway"
 MACHINE_KEY_ID = "local-machine"
 VALIDATOR_KEY_ID = "local-validator"
 START_TIMEOUT_S = 120.0
-DEFAULT_BUDGETS = dict(max_calls=64, per_call_timeout_s=600, cpu_s=3600, wall_s=3600,
+DEFAULT_BUDGETS = dict(max_calls=512, per_call_timeout_s=600, cpu_s=3600, wall_s=3600,
                        memory_bytes=2 * 1024**3, pids=1024, disk_bytes=10 * 1024**3)
 _FROM_LIMITS = ("memory_bytes", "disk_bytes", "pids", "wall_s", "per_call_timeout_s",
                 "max_calls")
