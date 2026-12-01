@@ -217,7 +217,7 @@ def _healthcheck(value: Any) -> dict | None:
         raise TaskDeclarationError(f"healthcheck is {sorted(keys)}")
     numbers = {k: value[k] for k in keys - {"command"}}
     if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v <= 3600 for v in numbers.values()) \
-            or not 1 <= value["retries"] <= 1000 or value["timeout_sec"] < 1:
+            or not 0 <= value["retries"] <= 1000 or value["timeout_sec"] < 1:
         raise TaskDeclarationError("healthcheck numbers are out of range")
     return dict(value)
 
