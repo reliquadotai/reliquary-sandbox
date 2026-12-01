@@ -9,7 +9,7 @@
 # Prints the gateway settings to add (RELIQUARY_SANDBOX_EPISODE_EGRESS_*).
 set -euo pipefail
 VENV=$1; STAMP=${2:-$(date -u -d '-2 days' +%Y%m%dT000000Z)}
-NET=rq-egress; BR=rq-egress0; SUBNET=172.31.250.0/24; GW=172.31.250.1; PORT=3128
+NET=rq-egress; BR=rq-egress0; SUBNET=172.31.250.0/24; GW=172.31.250.1; PORT=3128; GUARDED_PORT=3129
 E=/etc/reliquary-sandbox
 [[ "$STAMP" =~ ^[0-9]{8}T[0-9]{6}Z$ ]] || { echo "bad snapshot stamp"; exit 2; }
 
@@ -28,6 +28,7 @@ cat > /usr/local/sbin/rq-egress-firewall <<FW
 set -e
 for chain in INPUT DOCKER-USER; do iptables -N RQ-EGRESS-\$chain 2>/dev/null || iptables -F RQ-EGRESS-\$chain; done
 iptables -A RQ-EGRESS-INPUT -p tcp -d $GW --dport $PORT -j ACCEPT
+iptables -A RQ-EGRESS-INPUT -p tcp -d $GW --dport $GUARDED_PORT -j ACCEPT
 iptables -A RQ-EGRESS-INPUT -j DROP
 iptables -A RQ-EGRESS-DOCKER-USER -j DROP
 iptables -C INPUT -i $BR -j RQ-EGRESS-INPUT 2>/dev/null || iptables -I INPUT 1 -i $BR -j RQ-EGRESS-INPUT
@@ -44,7 +45,8 @@ chmod 0755 /usr/local/sbin/rq-egress-firewall
 install -d -m 0755 $E /var/log/rq-egress
 cat > $E/egress.json <<JSON
 {
-  "listen": [{"host": "$GW", "port": $PORT, "profile": "packages"}],
+  "listen": [{"host": "$GW", "port": $PORT, "profile": "packages"},
+             {"host": "$GW", "port": $GUARDED_PORT, "profile": "packages-guarded"}],
   "sources": ["$SUBNET"],
   "log": "/var/log/rq-egress/egress.jsonl",
   "limits": {"connections_per_source": 32, "connects_per_minute": 600,
@@ -54,15 +56,34 @@ cat > $E/egress.json <<JSON
     "packages": {
       "ports": [80, 443],
       "hosts": ["pypi.org", "files.pythonhosted.org",
+                "github.com", "codeload.github.com", "objects.githubusercontent.com",
+                "release-assets.githubusercontent.com", "raw.githubusercontent.com",
                 "archive.ubuntu.com", "security.ubuntu.com", "ports.ubuntu.com", "snapshot.ubuntu.com",
                 "deb.debian.org", "security.debian.org", "snapshot.debian.org",
                 "dl-cdn.alpinelinux.org",
-                "github.com", "codeload.github.com", "objects.githubusercontent.com",
-                "release-assets.githubusercontent.com", "raw.githubusercontent.com",
                 "registry.npmjs.org", "astral.sh", "releases.astral.sh",
                 "static.rust-lang.org", "index.crates.io", "static.crates.io",
                 "proxy.golang.org", "sum.golang.org",
-                "repo.anaconda.com", "conda.anaconda.org"],
+                "repo.anaconda.com", "conda.anaconda.org",
+                "huggingface.co", "*.huggingface.co", "*.hf.co"],
+      "rewrites": [
+        {"from": "http://archive.ubuntu.com/ubuntu/", "to": "https://snapshot.ubuntu.com/ubuntu/$STAMP/"},
+        {"from": "http://security.ubuntu.com/ubuntu/", "to": "https://snapshot.ubuntu.com/ubuntu/$STAMP/"},
+        {"from": "http://deb.debian.org/debian/", "to": "https://snapshot.debian.org/archive/debian/$STAMP/"},
+        {"from": "http://deb.debian.org/debian-security/", "to": "https://snapshot.debian.org/archive/debian-security/$STAMP/"}
+      ]
+    },
+    "packages-guarded": {
+      "ports": [80, 443],
+      "hosts": [
+                "archive.ubuntu.com", "security.ubuntu.com", "ports.ubuntu.com", "snapshot.ubuntu.com",
+                "deb.debian.org", "security.debian.org", "snapshot.debian.org",
+                "dl-cdn.alpinelinux.org",
+                "registry.npmjs.org", "astral.sh", "releases.astral.sh",
+                "static.rust-lang.org", "index.crates.io", "static.crates.io",
+                "proxy.golang.org", "sum.golang.org",
+                "repo.anaconda.com", "conda.anaconda.org",
+                "huggingface.co", "*.huggingface.co", "*.hf.co"],
       "rewrites": [
         {"from": "http://archive.ubuntu.com/ubuntu/", "to": "https://snapshot.ubuntu.com/ubuntu/$STAMP/"},
         {"from": "http://security.ubuntu.com/ubuntu/", "to": "https://snapshot.ubuntu.com/ubuntu/$STAMP/"},
@@ -112,7 +133,7 @@ sleep 1; systemctl is-active -q rq-egress-proxy
 
 cat <<OUT
 RELIQUARY_SANDBOX_EPISODE_EGRESS_NETWORK='$NET'
-RELIQUARY_SANDBOX_EPISODE_EGRESS_PROFILES='{"packages":{"proxy":"http://$GW:$PORT","env":{"UV_EXCLUDE_NEWER":"${STAMP:0:4}-${STAMP:4:2}-${STAMP:6:2}T00:00:00Z","PIP_UPLOADED_PRIOR_TO":"${STAMP:0:4}-${STAMP:4:2}-${STAMP:6:2}T00:00:00Z"}}}'
+RELIQUARY_SANDBOX_EPISODE_EGRESS_PROFILES='{"packages":{"proxy":"http://$GW:$PORT","env":{"UV_EXCLUDE_NEWER":"${STAMP:0:4}-${STAMP:4:2}-${STAMP:6:2}T00:00:00Z","PIP_UPLOADED_PRIOR_TO":"${STAMP:0:4}-${STAMP:4:2}-${STAMP:6:2}T00:00:00Z"}},"packages-guarded":{"proxy":"http://$GW:$GUARDED_PORT","env":{"UV_EXCLUDE_NEWER":"${STAMP:0:4}-${STAMP:4:2}-${STAMP:6:2}T00:00:00Z","PIP_UPLOADED_PRIOR_TO":"${STAMP:0:4}-${STAMP:4:2}-${STAMP:6:2}T00:00:00Z"}}}'
 # per env that may go online, e.g.:
-RELIQUARY_SANDBOX_EPISODE_EGRESS_ENVS='{"<env>":["packages"]}'
+RELIQUARY_SANDBOX_EPISODE_EGRESS_ENVS='{"<env>":["packages","packages-guarded"]}'
 OUT

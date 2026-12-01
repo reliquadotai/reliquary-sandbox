@@ -176,7 +176,7 @@ class Settings(BaseSettings):
     cathedral_setuid_helper_sha256: str | None = None
     # Online boxes: "none" refuses them; else the room's egress policy.
     cathedral_egress: Literal["none", "internet", "allowlist"] = "none"
-    cathedral_egress_allowlist: list[str] = Field(default_factory=list, max_length=32)
+    cathedral_egress_allowlist: list[str] = Field(default_factory=list, max_length=256)
     cathedral_snapshot_ttl_s: int = Field(default=604_800, ge=3600, le=604_800)
     cathedral_max_snapshots: int = Field(default=90, ge=1, le=1000)
     cathedral_snapshot_min_uses: int = Field(default=2, ge=1, le=1000)
