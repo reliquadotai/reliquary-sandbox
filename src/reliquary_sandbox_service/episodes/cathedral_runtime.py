@@ -48,6 +48,8 @@ _log = logging.getLogger(__name__)
 SETUID = HELPER_DIR + "/rq-setuid"
 SYNC_MAX_S = 40.0
 """Longest plain call sent as one sync exec (Cathedral waits 45 s)."""
+STOP_SLACK_S = 5
+"""Seconds added to a sync exec that stops the box's processes after its command."""
 WAIT_MAX_S = 35.0
 """Longest wait of one exec on a detached call; longer calls wait again in further execs."""
 STDIN_INLINE = 900_000
@@ -63,13 +65,18 @@ if [ "$p" != - ]; then $B mkdir -p -m 1777 @T@ && $B chmod 1777 @T@ && $B mkdir 
   || { printf 'RQX-PREP'; exit 0; }; fi
 if [ "$w" != - ] && ! cd -- "$w" 2>/dev/null; then printf 'RQX-NOCWD'; exit 0; fi
 """).replace("@T@", TOOLS_DIR)
+# The script in $ra (STOP_PROCESSES), as root, once the command ended; " <status>" in $z.
+_AFTER = r"""
+z=; if [ "${ra:--}" != - ]; then $B sh -c "$ra" after </dev/null >/dev/null 2>&1; z=" $?"; fi
+"""
 # $1 nonce, $2 uid ("-": stay root), $3 gid, $4 workdir ("-": /), $5 stdin ("-" none,
-# "@" base64 on our stdin, else a staged file), $6 the workdir to prepare ("-": none), then
+# "@" base64 on our stdin, else a staged file), $6 the workdir to prepare ("-": none), $7 a
+# script run as root once the command ended ("-": none; its status ends the trailer), then
 # the command. The command's stdout and stderr come back base64 between markers the command
 # cannot forge (its own output is encoded), with its exit status and the room's busy CPU
 # jiffies.
 EXEC_WRAP = _script(r"""
-t=/dev/shm/.rq-x.$1; u=$2; g=$3; w=$4; i=$5; p=$6; shift 6
+t=/dev/shm/.rq-x.$1; u=$2; g=$3; w=$4; i=$5; p=$6; ra=$7; shift 7
 B=@B@
 run() { if [ "$u" = - ]; then "$@"; else @S@ "$u" "$g" "$@"; fi; }
 """ + PREPARE + r"""
@@ -79,10 +86,11 @@ read -r _ us ni sy _ _ irq sirq st _ < /proc/stat; c0=$((us + ni + sy + irq + si
     @) $B base64 -d | run "$@" 2>"$t.e" ;;
     *) run "$@" <"$i" 2>"$t.e" ;;
   esac; echo $? > "$t.s"; } | $B base64 -w 0
+""" + _AFTER + r"""
 printf '\nRQX-ERR '; $B base64 -w 0 "$t.e" 2>/dev/null
 s=-1; [ -f "$t.s" ] && read -r s < "$t.s"
 read -r _ us ni sy _ _ irq sirq st _ < /proc/stat
-printf '\nRQX-END %s %s %s\n' "$s" "$c0" $((us + ni + sy + irq + sirq + st))
+printf '\nRQX-END %s %s %s%s\n' "$s" "$c0" $((us + ni + sy + irq + sirq + st)) "$z"
 $B rm -f "$t.e" "$t.s"; case $i in -|@) ;; *) $B rm -f "$i" ;; esac
 """).replace("@S@", SETUID)
 # SIGKILL everything except PID 1 (the room's `sleep infinity`), this shell's ancestors and
@@ -115,26 +123,31 @@ $B mkfifo "$t.f" || exit 1
 wait
 $B mv "$t.c" "$t.s"
 """.replace("@S@", SETUID))
-# Wait up to $k tenths of a second for the job; print RQX-WAIT if it still runs, else its
-# output and trailer (status 137 when the job was killed before it finished).
+# Wait up to $k tenths of a second for the job, by the clock (on a busy room each round takes
+# longer than its sleep, and Cathedral cuts the exec 8 s after the wait); print RQX-WAIT if it
+# still runs, else its output and trailer (status 137 when the job was killed before it
+# finished).
 _WAIT = r"""
 q=$($B cat "$t.p" 2>/dev/null)
 alive() { [ -n "$q" ] && read -r x < "/proc/$q/stat" 2>/dev/null && set -- ${x##*) } \
   && [ "$1" != Z ]; }
-while [ ! -f "$t.s" ] && [ "$k" -gt 0 ] && alive; do $B sleep 0.1; k=$((k - 1)); done
+cs() { read -r c _ < /proc/uptime; c=${c%.*}${c#*.}; echo "${c#0}"; }
+e=$(( $(cs) + k * 10 ))
+while [ ! -f "$t.s" ] && [ "$(cs)" -lt "$e" ] && alive; do $B sleep 0.1; done
 if [ -f "$t.s" ]; then read -r s < "$t.s"; elif alive; then printf 'RQX-WAIT'; exit 0; else s=137; fi
+""" + _AFTER + r"""
 $B cat "$t.o" 2>/dev/null
 printf '\nRQX-ERR '; $B base64 -w 0 "$t.e" 2>/dev/null
 read -r _ us ni sy _ _ irq sirq st _ < /proc/stat
 c0=$($B cat "$t.0" 2>/dev/null)
-printf '\nRQX-END %s %s %s\n' "$s" "${c0:-0}" $((us + ni + sy + irq + sirq + st))
+printf '\nRQX-END %s %s %s%s\n' "$s" "${c0:-0}" $((us + ni + sy + irq + sirq + st)) "$z"
 $B rm -f "$t.o" "$t.e" "$t.c" "$t.s" "$t.f" "$t.p" "$t.i" "$t.0"
 case $i in /work/.rq-in.*) $B rm -f "$i" ;; esac
 """
 # $1 JOB, $2 nonce, $3 uid, $4 gid, $5 workdir, $6 stdin, $7 workdir to prepare, $8 byte cap,
-# $9 wait (tenths), then the command.
+# $9 wait (tenths), $10 the script run after the job (as EXEC_WRAP's $7), then the command.
 DETACH_WRAP = _script(r"""
-J=$1; t=/dev/shm/.rq-x.$2; u=$3; g=$4; w=$5; i=$6; p=$7; n=$8; k=$9; shift 9
+J=$1; t=/dev/shm/.rq-x.$2; u=$3; g=$4; w=$5; i=$6; p=$7; n=$8; k=$9; ra=${10}; shift 10
 B=@B@
 """ + PREPARE + r"""
 case $i in -) i=/dev/null ;; @) $B base64 -d > "$t.i" || exit 1; i=$t.i ;; esac
@@ -142,9 +155,9 @@ read -r _ us ni sy _ _ irq sirq st _ < /proc/stat; echo $((us + ni + sy + irq + 
 $B setsid $B sh -c "$J" job "$t" "$u" "$g" "$i" "$n" "$@" < /dev/null > /dev/null 2>&1 &
 echo $! > "$t.p"
 """ + _WAIT)
-# $1 nonce, $2 wait (tenths), $3 the staged stdin file ("-": none).
+# $1 nonce, $2 wait (tenths), $3 the staged stdin file ("-": none), $4 the script run after.
 WAIT_JOB = _script(r"""
-t=/dev/shm/.rq-x.$1; k=$2; i=$3
+t=/dev/shm/.rq-x.$1; k=$2; i=$3; ra=$4
 B=@B@
 """ + _WAIT)
 KILL_JOB = _script(r"""
@@ -154,11 +167,14 @@ B=@B@; q=$($B cat "/dev/shm/.rq-x.$1.p" 2>/dev/null)
 # CLEAR_ROOT then TAR_EXTRACT ($1 root, $2 extraction directory); rm failing exits 4.
 RESTORE_ROOT = _script('[ -L "$1" ] && exit 3; @B@ rm -rf -- "$1" || exit 4; '
                        '@B@ mkdir -p -- "$2" && cd -- "$2" && exec @B@ tar -xof -')
-_END = re.compile(r"\nRQX-ERR ([A-Za-z0-9+/=]*)\nRQX-END (-?\d+) (\d+) (\d+)\n?\Z")
+_END = re.compile(r"\nRQX-ERR ([A-Za-z0-9+/=]*)\nRQX-END (-?\d+) (\d+) (\d+)(?: (\d+))?\n?\Z")
 
 
 def _waiting(reply: dict[str, Any]) -> bool:
-    return (reply.get("stdout") or "").startswith("RQX-WAIT")
+    """The job still runs: our wait said so, or Cathedral cut the wait exec with no output (the
+    detached job outlives it; the next wait reads its result)."""
+    out = reply.get("stdout") or ""
+    return out.startswith("RQX-WAIT") or (bool(reply.get("timed_out")) and not out)
 
 
 def _b64(text: str) -> bytes:
@@ -170,6 +186,7 @@ def _b64(text: str) -> bytes:
 
 
 class CathedralBoxRuntime(TaskBoxRuntime):
+    FUSED_STOP = True
     NS = "rq-ns"
     BOX = "rq-box"
     EPISODE = "rq-ep"
@@ -179,7 +196,8 @@ class CathedralBoxRuntime(TaskBoxRuntime):
         super().__init__(settings, client=None, namespace=namespace, exec_transport=_NO_DOCKER)
         if client is None:
             key = Path(settings.cathedral_key_file).read_text().strip()
-            client = CathedralClient(settings.cathedral_api_url, key)
+            client = CathedralClient(settings.cathedral_api_url, key,
+                                     retry_window_s=settings.cathedral_retry_window_s)
         self.api = client
         state_dir = Path(settings.state_dir)
         state_dir.mkdir(parents=True, exist_ok=True)
@@ -496,7 +514,11 @@ class CathedralBoxRuntime(TaskBoxRuntime):
     def exec(self, box_id: str, argv: list[str], *, timeout_s: float, output_limit: int,
              stdin: bytes | None = None, env: dict[str, str] | None = None,
              workdir: str | None = None, user: str | None = None,
-             on_timeout: Callable[[], None] | None = None, drain_s: float = 0.0) -> ExecResult:
+             on_timeout: Callable[[], None] | None = None, drain_s: float = 0.0,
+             stop_after: bool = False) -> ExecResult:
+        """`stop_after`: STOP_PROCESSES runs as root in the same exec once the command ended
+        (one Cathedral call instead of two); `ExecResult.stopped` says whether it succeeded,
+        None when it did not run (the output was lost or the job could not be killed)."""
         if not argv or not math.isfinite(timeout_s) or timeout_s <= 0:
             raise ValueError("A command and a positive finite timeout are required")
         record = self._record(box_id)
@@ -504,6 +526,7 @@ class CathedralBoxRuntime(TaskBoxRuntime):
         uid, gid = self._ids(box_id, record, user)
         nonce = secrets.token_hex(8)
         prepare = record.get("prepare") or "-"
+        after = STOP_PROCESSES if stop_after else "-"
         mode, inline = "-", None
         try:
             if stdin is not None:
@@ -517,8 +540,9 @@ class CathedralBoxRuntime(TaskBoxRuntime):
             if timeout_s <= SYNC_MAX_S and on_timeout is None:
                 body: dict[str, Any] = {
                     "command": [HELPER, "sh", "-c", EXEC_WRAP, "rqx", nonce, uid, gid,
-                                workdir or "-", mode, prepare, *argv],
-                    "env": env_all, "timeout_seconds": max(1, math.ceil(timeout_s))}
+                                workdir or "-", mode, prepare, after, *argv],
+                    "env": env_all,
+                    "timeout_seconds": max(1, math.ceil(timeout_s) + (STOP_SLACK_S if stop_after else 0))}
                 if inline is not None:
                     body["stdin"] = inline
                 reply = self.api.exec(sandbox_id, body)
@@ -527,7 +551,7 @@ class CathedralBoxRuntime(TaskBoxRuntime):
                 reply, timed_out = self._detached(
                     sandbox_id, nonce, mode, timeout_s, on_timeout, drain_s, env_all, inline,
                     [JOB, nonce, uid, gid, workdir or "-", mode, prepare, str(output_limit + 1)],
-                    argv)
+                    argv, after)
             if prepare != "-" and not (reply.get("stdout") or "").startswith("RQX-PREP"):
                 with self._state_lock:
                     if box_id in self._rooms:
@@ -539,7 +563,8 @@ class CathedralBoxRuntime(TaskBoxRuntime):
 
     def _detached(self, sandbox_id: str, nonce: str, mode: str, timeout_s: float,
                   on_timeout: Callable[[], None] | None, drain_s: float, env: dict[str, str],
-                  inline: str | None, head: list[str], argv: list[str]) -> tuple[dict, bool]:
+                  inline: str | None, head: list[str], argv: list[str],
+                  after: str = "-") -> tuple[dict, bool]:
         """A call that may outlive one exec, or must be stoppable: one exec starts it detached
         and waits up to WAIT_MAX_S, later ones wait again. At our deadline `on_timeout` stops
         it, the drain is waited for, then the job is killed. Most calls take one exec."""
@@ -556,9 +581,10 @@ class CathedralBoxRuntime(TaskBoxRuntime):
             return self.api.exec(sandbox_id, body)
 
         def again(seconds: float) -> dict[str, Any]:
-            return sync([WAIT_JOB, "rqw", nonce, mode], tenths(seconds))
+            wait = tenths(seconds)
+            return sync([WAIT_JOB, "rqw", nonce, str(wait), mode, after], wait)
 
-        reply = sync([DETACH_WRAP, "rqd", *head, str(tenths(timeout_s)), *argv],
+        reply = sync([DETACH_WRAP, "rqd", *head, str(tenths(timeout_s)), after, *argv],
                      tenths(timeout_s), inline)
         while _waiting(reply) and time.monotonic() < deadline:
             reply = again(deadline - time.monotonic())
@@ -599,7 +625,9 @@ class CathedralBoxRuntime(TaskBoxRuntime):
         self._cpu_seen(box_id, int(found.group(3)), int(found.group(4)))
         truncated = len(stdout) > output_limit or len(stderr) > output_limit
         code = -1 if timed_out else int(found.group(2))
-        return ExecResult(stdout[:output_limit], stderr[:output_limit], code, timed_out, truncated)
+        stopped = None if found.group(5) is None else found.group(5) == "0"
+        return ExecResult(stdout[:output_limit], stderr[:output_limit], code, timed_out, truncated,
+                          stopped)
 
     def restore_root(self, box_id: str, root: str, data: bytes, dest_root: str, *,
                      user: str | None = None, timeout_s: Callable[[], float | None] | None = None

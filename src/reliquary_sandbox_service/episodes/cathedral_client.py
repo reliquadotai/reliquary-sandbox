@@ -47,10 +47,14 @@ def _error(status: int, body: Any) -> CathedralError:
 
 class CathedralClient:
     def __init__(self, base_url: str, key: str, *, timeout_s: float = 60.0, retries: int = 4,
-                 session: httpx.Client | None = None, user_agent: str = "reliquary-sandbox"):
+                 retry_window_s: float = 0.0, session: httpx.Client | None = None,
+                 user_agent: str = "reliquary-sandbox"):
+        """A failed call that is safe to repeat is retried `retries` times, then on while it is
+        younger than `retry_window_s` (Cathedral's 502/503 bursts last a minute or two)."""
         self.base_url = base_url.rstrip("/")
         self.timeout_s = timeout_s
         self.retries = retries
+        self.retry_window_s = retry_window_s
         self.session = session or httpx.Client(follow_redirects=False)
         self.session.headers.update({"Authorization": "Bearer " + key, "User-Agent": user_agent})
 
@@ -63,14 +67,19 @@ class CathedralClient:
         if data is not None:
             headers["Content-Type"] = "application/octet-stream"
         delay = 0.5
-        for attempt in range(self.retries + 1):
+        started = time.monotonic()
+        attempt = -1
+        while True:
+            attempt += 1
+            last = attempt >= self.retries and (
+                time.monotonic() - started + delay > self.retry_window_s)
             try:
                 response = self.session.request(
                     method, self.base_url + path, json=body if data is None else None,
                     content=data, params=params, headers=headers,
                     timeout=timeout_s or self.timeout_s)
             except httpx.HTTPError as exc:
-                if attempt == self.retries:
+                if last:
                     raise CathedralError(None, "unreachable", str(exc)) from exc
             else:
                 if response.status_code == 404 and ok_missing:
@@ -88,7 +97,7 @@ class CathedralClient:
                     payload = response.text[:300]
                 error = _error(response.status_code, payload)
                 # Only a call that is safe to repeat is retried: reads and keyed writes.
-                if response.status_code not in RETRY_STATUSES or attempt == self.retries or (
+                if response.status_code not in RETRY_STATUSES or last or (
                         method != "GET" and not idempotent):
                     raise error
                 retry_after = response.headers.get("Retry-After")
@@ -97,7 +106,6 @@ class CathedralClient:
             _log.debug("cathedral %s %s: retrying (attempt %d)", method, path, attempt + 1)
             time.sleep(delay)
             delay = min(delay * 2, 8.0)
-        raise AssertionError("unreachable")
 
     # -- rooms -----------------------------------------------------------------
 

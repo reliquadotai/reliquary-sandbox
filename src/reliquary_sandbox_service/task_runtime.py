@@ -474,6 +474,9 @@ class ExecResult:
     exit_code: int
     timed_out: bool
     truncated: bool
+    stopped: bool | None = None
+    """With `stop_after`: whether the box's processes were stopped in the same exec (None:
+    not run there; the caller stops them with its own call)."""
 
 
 class TaskBoxRuntime:
@@ -1479,21 +1482,27 @@ class TaskBoxRuntime:
             return False
         return self._probe(box_id)
 
+    FUSED_STOP = False
+    """Whether `exec` can stop the box's processes in the same call (`stop_after`)."""
+
     def run_program(self, box_id: str, argv: list[str], *, timeout_s: float, output_limit: int,
-                    env: dict[str, str], workdir: str, user: str | None) -> ExecResult:
+                    env: dict[str, str], workdir: str, user: str | None,
+                    stop_after: bool = False) -> ExecResult:
         """An env hook's program (prepare, extract, grade), run as given through
         RUN_PROGRAM with a fresh nonce. Its stdout without the open marker is
         an InfraFault (ours) whatever the exit code, unless the exec could not
         start (OCI text); exit 0 without the close marker too. Never re-run:
-        a program may have side effects."""
+        a program may have side effects. `stop_after` on a FUSED_STOP runtime
+        also stops the box's processes in the same exec (`ExecResult.stopped`)."""
         if not argv:
             raise ValueError("A command is required")
         nonce = _new_nonce()
         opened, closed_marker = frame_markers(nonce)
         overhead = len(opened) + len(closed_marker)
+        fused = {"stop_after": True} if stop_after and self.FUSED_STOP else {}
         result = self.exec(box_id, [HELPER, "sh", "-c", RUN_PROGRAM, "run", nonce, *argv],
                            timeout_s=timeout_s, output_limit=output_limit + overhead, env=env,
-                           workdir=workdir, user=user)
+                           workdir=workdir, user=user, **fused)
         out = result.stdout
         if out.startswith(opened):
             closed = out.endswith(closed_marker) and len(out) >= overhead

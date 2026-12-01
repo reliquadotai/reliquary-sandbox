@@ -183,6 +183,8 @@ class Settings(BaseSettings):
     cathedral_snapshot_parallel: int = Field(default=4, ge=1, le=32)
     cathedral_import_timeout_s: float = Field(default=1800, ge=60)
     cathedral_create_timeout_s: float = Field(default=180, ge=10, le=900)
+    cathedral_retry_window_s: float = Field(default=90, ge=0, le=600)
+    """How long a Cathedral call safe to repeat (reads, keyed writes) is retried on 429/5xx."""
     # Booted forks kept ready per served image, and how long one may wait before it is renewed.
     cathedral_pool_per_image: int = Field(default=0, ge=0, le=64)
     cathedral_pool_idle_s: float = Field(default=3600, ge=60, le=72_000)

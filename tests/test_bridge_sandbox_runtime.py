@@ -205,3 +205,32 @@ async def test_exists_is_delegated_to_the_helper_check():
     assert await box.exists("/work/out") and await box.exists("out/a")
     assert await box.exists("/work/dangling") and not await box.exists("/work/none")
     assert not [argv for _, argv, *_ in boxes.exec_log]  # the image's `test` never runs
+
+
+async def test_a_runtime_that_stops_within_its_run_gets_no_second_call():
+    calls = []
+
+    class Fused(Inner):
+        runs_with_stop = True
+
+        async def run(self, argv, env, *, stop_after=False):
+            calls.append(("run", stop_after))
+            return ProgramResult(0, "out", "err")
+
+    inner = Fused()
+    await SandboxRuntime(inner, stop_after_run=True).run(["bash", "/tests/test.sh"], {})
+    await SandboxRuntime(inner).run(["true"], {})
+    assert calls == [("run", True), ("run", False)]
+    assert ("stop_processes",) not in inner.calls
+
+
+async def test_a_local_runtime_stops_with_its_own_call_where_the_exec_cannot():
+    boxes = FakeBoxes([IMAGE])
+    boxes.create("s-1", "s-1", BoxSpec(image=IMAGE, workdir="/work", env={}, user=None,
+                                       memory_bytes=1, nano_cpus=1, pids=16, disk_bytes=1,
+                                       lifetime_s=60))
+    inner = LocalRuntime(boxes, "s-1", workdir="/work", env={}, user="0:0",
+                         deadline=time.monotonic() + 10, output_limit=1024)
+    await SandboxRuntime(inner, stop_after_run=True).run(["true"], {})
+    names = [c[0] for c in boxes.helper_calls]
+    assert names[-2:] == ["run_program", "stop_processes"]

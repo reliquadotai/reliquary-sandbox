@@ -15,7 +15,8 @@ restored is graded 0 `grading_failed` (never aborted: the agent's bytes can caus
 
 `stop_after_run=True` (grading boxes): after each `run` returns, every process left in
 the box is SIGKILLed before the result is handed back, so nothing a command started
-(the agent's code under test) can still rewrite what the reward code reads next.
+(the agent's code under test) can still rewrite what the reward code reads next. An inner
+runtime with `runs_with_stop` does it within the run (on Cathedral, in the command's exec).
 
 Calls are serialised: verifiers runs a task's rewards concurrently (`asyncio.gather`),
 so one lock is held over every delegated call, over a `run` and its stop, and over
@@ -78,15 +79,20 @@ class SandboxRuntime(Runtime):
 
     async def run(self, argv: list[str], env: dict[str, str]) -> VerifiersProgramResult:
         async with self._serial:  # the command and the stop after it, as one call
+            fused = self.stop_after_run and getattr(self.inner, "runs_with_stop", False)
             try:
-                result = await self.inner.run(list(argv), dict(env))
+                if fused:  # the inner runtime stops the box before it returns
+                    result = await self.inner.run(list(argv), dict(env), stop_after=True)
+                else:
+                    result = await self.inner.run(list(argv), dict(env))
             except BaseException:
                 try:  # best effort; the original exception is the one kept
                     await self._stop_after()
                 except Exception:
                     pass
                 raise
-            await self._stop_after()
+            if not fused:
+                await self._stop_after()
         return VerifiersProgramResult(result.exit_code, result.stdout, result.stderr)
 
     async def run_program(self, argv: list[str], env: dict[str, str]) -> VerifiersProgramResult:

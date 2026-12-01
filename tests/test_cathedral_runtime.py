@@ -482,3 +482,97 @@ def test_calls_as_another_user_go_through_rq_setuid(setup, monkeypatch):
                             user="1000:1000")
     assert plain.stdout == detached.stdout == b"hi\n" and plain.exit_code == 0
     assert all("1000" in command for command in seen)
+
+
+@pytest.mark.parametrize("sync_max", [40.0, 0.0])
+def test_stop_after_runs_in_the_same_exec_once_the_command_ended(setup, monkeypatch, sync_max):
+    api, runtime, _, spec = setup
+    box = _box(runtime, spec)
+    monkeypatch.setattr(cr, "SYNC_MAX_S", sync_max)  # 0: the detached path
+    seen = Path(spec.workdir) / "seen"
+    # Never the real STOP_PROCESSES here: it would signal the test host's processes.
+    monkeypatch.setattr(cr, "STOP_PROCESSES", f"cat {spec.workdir}/done > {seen}")
+    execs = []
+    real = api.exec
+    api.exec = lambda sid, body: execs.append(body) or real(sid, body)
+    result = runtime.exec(box, ["sh", "-c", f"echo out; echo err >&2; echo ran > {spec.workdir}/done; exit 4"],
+                          timeout_s=10, output_limit=100, stop_after=True)
+    assert (result.stdout, result.stderr, result.exit_code) == (b"out\n", b"err\n", 4)
+    assert result.stopped is True and seen.read_text() == "ran\n"
+    assert len(execs) == 1
+
+
+def test_stop_after_reports_a_failed_stop_and_is_off_by_default(setup, monkeypatch):
+    _, runtime, _, spec = setup
+    box = _box(runtime, spec)
+    monkeypatch.setattr(cr, "STOP_PROCESSES", "exit 3")
+    assert runtime.exec(box, ["true"], timeout_s=10, output_limit=100, stop_after=True).stopped is False
+    monkeypatch.setattr(cr, "STOP_PROCESSES", f"touch {spec.workdir}/stopped")
+    assert runtime.exec(box, ["true"], timeout_s=10, output_limit=100).stopped is None
+    assert not (Path(spec.workdir) / "stopped").exists()
+
+
+def test_run_program_stops_in_its_exec_on_cathedral(setup, monkeypatch):
+    api, runtime, _, spec = setup
+    box = _box(runtime, spec)
+    monkeypatch.setattr(cr, "STOP_PROCESSES", "true")
+    execs = []
+    real = api.exec
+    api.exec = lambda sid, body: execs.append(body) or real(sid, body)
+    result = runtime.run_program(box, ["sh", "-c", "echo hi"], timeout_s=10, output_limit=100,
+                                 env={}, workdir=spec.workdir, user=None, stop_after=True)
+    assert (result.stdout, result.stopped, len(execs)) == (b"hi\n", True, 1)
+
+
+def test_client_retries_within_its_window(monkeypatch):
+    seen = []
+
+    def handler(request):
+        seen.append(request.headers.get("Idempotency-Key"))
+        return httpx.Response(502 if len(seen) < 8 else 200, json={"ok": len(seen)})
+
+    clock = [0.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+    session = httpx.Client(transport=httpx.MockTransport(handler))
+    assert CathedralClient("https://example.test", "k", retries=2, retry_window_s=60,
+                           session=session).create({}) == {"ok": 8}
+    assert len(set(seen)) == 1  # one key for every attempt
+    seen.clear()
+    clock[0] = 0.0
+    with pytest.raises(CathedralError) as info:
+        CathedralClient("https://example.test", "k", retries=2, retry_window_s=0,
+                        session=session).create({})
+    assert info.value.status == 502 and len(seen) == 3
+
+
+def test_a_long_detached_call_waits_in_each_exec_instead_of_polling(setup, monkeypatch):
+    api, runtime, _, spec = setup
+    box = _box(runtime, spec)
+    monkeypatch.setattr(cr, "SYNC_MAX_S", 0.0)
+    monkeypatch.setattr(cr, "WAIT_MAX_S", 1.0)
+    execs = []
+    real = api.exec
+    api.exec = lambda sid, body: execs.append(body) or real(sid, body)
+    result = runtime.exec(box, ["sh", "-c", "sleep 3; echo done"], timeout_s=20, output_limit=100)
+    assert result.stdout == b"done\n" and result.exit_code == 0
+    assert len(execs) <= 5  # about one per WAIT_MAX_S, not one per round trip
+
+
+def test_a_wait_exec_cut_by_cathedral_waits_again_instead_of_losing_the_output(setup, monkeypatch):
+    api, runtime, _, spec = setup
+    box = _box(runtime, spec)
+    monkeypatch.setattr(cr, "SYNC_MAX_S", 0.0)
+    monkeypatch.setattr(cr, "WAIT_MAX_S", 1.0)
+    cut = []
+    real = api.exec
+
+    def exec_(sid, body):
+        if body["command"][3] == cr.WAIT_JOB and not cut:  # Cathedral's own timeout: no output
+            cut.append(True)
+            return {"stdout": "", "stderr": "", "exit_code": 124, "timed_out": True}
+        return real(sid, body)
+
+    api.exec = exec_
+    result = runtime.exec(box, ["sh", "-c", "sleep 2; echo done"], timeout_s=20, output_limit=100)
+    assert cut and result.stdout == b"done\n" and result.exit_code == 0

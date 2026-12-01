@@ -147,14 +147,25 @@ class LocalRuntime:
     def process_env(self, env: dict[str, str]) -> dict[str, str]:
         return {**self.env, **env}
 
-    async def run(self, argv: list[str], env: dict[str, str]) -> ProgramResult:
+    runs_with_stop = True
+    """`run(..., stop_after=True)` stops the box's processes before it returns."""
+
+    async def run(self, argv: list[str], env: dict[str, str], *,
+                  stop_after: bool = False) -> ProgramResult:
+        """`stop_after`: every process left in the box is stopped (as `stop_processes`) before
+        the result is returned; in the command's own exec where the box runtime can, else
+        with a call of its own. If the command raises, the caller stops the box."""
         timeout_s = self._remaining()
         argv, env = list(argv), self.process_env(env)
 
         def work() -> ProgramResult:
+            fused = {"stop_after": True} if stop_after else {}
             result = self.boxes.run_program(self.box_id, argv, timeout_s=timeout_s,
                                             output_limit=self.output_limit, env=env,
-                                            workdir=self.config.workdir, user=self.user)
+                                            workdir=self.config.workdir, user=self.user,
+                                            **fused)
+            if stop_after and result.stopped is not True and not result.timed_out:
+                self.boxes.stop_processes(self.box_id, timeout_s=self._left())
             if result.timed_out:
                 if not self.boxes.daemon_reachable():
                     raise InfraFault(f"{argv[0]} timed out and the Docker daemon is unreachable")
