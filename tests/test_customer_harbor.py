@@ -17,7 +17,7 @@ pytest.importorskip("verifiers.v1")
 from fake_boxes import FakeBoxes  # noqa: E402
 
 from reliquary_sandbox.customer_versions import CustomerVersionError, CustomerVersions  # noqa: E402
-from reliquary_sandbox.episode_task import TaskNetwork  # noqa: E402
+from reliquary_sandbox.episode_task import EnvInfraError, TaskNetwork  # noqa: E402
 from reliquary_sandbox_service.episodes.grader import Grader, run_step  # noqa: E402
 from reliquary_sandbox_service.episodes.testing import ExecResult  # noqa: E402
 from reliquary_sandbox_service.task_runtime import BoxSpec  # noqa: E402
@@ -31,6 +31,7 @@ from reliquary_sandbox_verifiers.customer_harbor import (  # noqa: E402
     SHARED_PRISTINE_SCRIPT,
     SHARED_STATE,
     STAGE_TESTS,
+    _run_healthcheck,
     reward_of,
     task_from_harbor,
 )
@@ -333,3 +334,75 @@ def test_a_harbor_version_with_a_task_outside_our_registry_is_refused(tmp_path):
     with pytest.raises(CustomerVersionError, match="mirrored task images"):
         versions.load("acct/tb3@" + "a" * 64)
     assert versions.images() == []
+
+
+HEALTH = {"command": "test -f /ready", "interval_sec": 2.0, "timeout_sec": 30.0, "start_period_sec": 10.0,
+          "start_interval_sec": 1.0, "retries": 3}
+
+
+class CheckRuntime:
+    """Exit codes of successive health check runs, on a fake clock the sleeps advance."""
+
+    def __init__(self, codes):
+        self.codes, self.now, self.runs = list(codes), 0.0, []
+
+    async def run(self, argv, env):
+        self.runs.append(argv)
+        return SimpleNamespace(exit_code=self.codes.pop(0))
+
+    def clock(self):
+        return self.now
+
+    async def sleep(self, seconds):
+        self.now += seconds
+
+
+def check(codes, health=HEALTH):
+    import asyncio
+
+    runtime = CheckRuntime(codes)
+    asyncio.run(_run_healthcheck(runtime, health, clock=runtime.clock, sleep=runtime.sleep))
+    return runtime
+
+
+def test_a_health_check_runs_until_it_passes_and_its_start_period_does_not_count():
+    runtime = check([1] * 10 + [1, 1, 0])  # 10 failures within the 10 s start period, then 2 that count
+    assert runtime.runs[0] == ["timeout", "30", "sh", "-c", "test -f /ready"] and len(runtime.runs) == 13
+
+
+def test_a_health_check_that_keeps_failing_fails_the_open():
+    with pytest.raises(EnvInfraError, match="3 times in a row"):
+        check([1] * 30, {**HEALTH, "start_period_sec": 0.0})
+
+
+@pytest.mark.parametrize("value, message", [
+    ({"command": "x"}, "healthcheck is"),
+    ({**HEALTH, "command": " "}, "healthcheck is"),
+    ({**HEALTH, "retries": 0}, "out of range"),
+    ({**HEALTH, "timeout_sec": 99999}, "out of range"),
+])
+def test_a_health_check_declaration_that_cannot_be_served_is_refused(value, message):
+    with pytest.raises(TaskDeclarationError, match=message):
+        task_from_harbor(declared(healthcheck=value))
+
+
+def test_a_shared_task_marks_its_start_before_its_health_check_so_its_setup_travels():
+    import asyncio
+
+    task = task_from_harbor(declared(verifier_mode="shared", artifacts=[],
+                                     healthcheck={**HEALTH, "start_period_sec": 0.0}))
+    ran = []
+
+    class Runtime:
+        async def prepare_setup(self):
+            pass
+
+        async def prepare_execution(self, routes):
+            pass
+
+        async def run(self, argv, env):
+            ran.append("mark" if argv[:2] == ["sh", "-c"] and argv[2] == SHARED_MARK_SCRIPT else argv[0])
+            return SimpleNamespace(exit_code=0)
+
+    asyncio.run(task.prepare(Runtime()))
+    assert ran == ["mark", "timeout"]

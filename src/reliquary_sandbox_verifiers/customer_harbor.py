@@ -30,6 +30,11 @@ left) carries the agent's whole filesystem instead, as reliquary-environments' T
 
 Trust there is Harbor's same-box grading: the agent's files land as root over the whole filesystem.
 
+A task's health check (`healthcheck`, Harbor's `[environment.healthcheck]`) runs in the agent's box before the agent
+starts, as Harbor runs it: the command, under `timeout`, until it exits 0; failures in its start period do not
+count, `retries` consecutive ones fail the open (Harbor's HealthcheckError). Datasets use it as the task's setup (a
+data download, a one-time install), so a shared task marks the agent's start before it: what it leaves travels.
+
 A separate task whose verifier is an image of its own (`verifier_image`, Harbor's `[verifier].environment` or
 `tests/Dockerfile`) grades in a box of that image (`SandboxTask.grading_image`), at `verifier_workdir` when
 declared; the agent's image never runs there.
@@ -202,6 +207,45 @@ def _data(declared: dict) -> Any:
                            artifacts=[strict(Artifact, a) for a in artifacts])
 
 
+def _healthcheck(value: Any) -> dict | None:
+    """The declaration's health check (Catalyst `harbor.read_task`), its numbers checked; None without one."""
+    if value is None:
+        return None
+    keys = {"command", "interval_sec", "timeout_sec", "start_period_sec", "start_interval_sec", "retries"}
+    if not isinstance(value, dict) or set(value) != keys or not isinstance(value["command"], str) \
+            or not value["command"].strip():
+        raise TaskDeclarationError(f"healthcheck is {sorted(keys)}")
+    numbers = {k: value[k] for k in keys - {"command"}}
+    if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v <= 3600 for v in numbers.values()) \
+            or not 1 <= value["retries"] <= 1000 or value["timeout_sec"] < 1:
+        raise TaskDeclarationError("healthcheck numbers are out of range")
+    return dict(value)
+
+
+async def _run_healthcheck(runtime: Any, check: dict, clock=None, sleep=None) -> None:
+    """Harbor's `run_healthcheck`: the command until it exits 0; `retries` consecutive failures after the start
+    period raise (the open fails, as Harbor's trial does)."""
+    import asyncio
+    import time
+
+    clock, sleep = clock or time.monotonic, sleep or asyncio.sleep
+    start_period_end = clock() + float(check["start_period_sec"])
+    failures = 0
+    command = ["timeout", str(max(1, int(check["timeout_sec"]))), "sh", "-c", check["command"]]
+    while True:
+        in_start_period = clock() < start_period_end
+        done = await runtime.run(command, {})
+        if done.exit_code == 0:
+            return
+        if in_start_period:
+            await sleep(float(check["start_interval_sec"]))
+            continue
+        failures += 1
+        if failures >= int(check["retries"]):
+            raise EnvInfraError(f"health check failed {failures} times in a row (exit {done.exit_code})")
+        await sleep(float(check["interval_sec"]))
+
+
 def _network(value: Any) -> TaskNetwork | None:
     """The declaration's network plan (Catalyst `harbor.task_network`): None offline, else the egress profile and
     the phases it is online in. A gateway that does not offer the profile for the env refuses the task."""
@@ -245,6 +289,7 @@ def task_from_harbor(declared: dict, *, defaults: BridgeDefaults = BridgeDefault
     verifier_env = _literal_env(declared.get("verifier_env"), "verifier_env")
     collect = declared.get("collect") or []
     network = _network(declared.get("network"))
+    healthcheck = _healthcheck(declared.get("healthcheck"))
     shared = declared.get("verifier_mode", "separate")
     if shared not in ("separate", "shared"):
         raise TaskDeclarationError("verifier_mode is separate or shared")
@@ -290,6 +335,8 @@ def task_from_harbor(declared: dict, *, defaults: BridgeDefaults = BridgeDefault
             marked = await runtime.run(["sh", "-c", SHARED_MARK_SCRIPT], {})
             if marked.exit_code:
                 raise EnvInfraError(f"marking the agent's start failed (exit {marked.exit_code})")
+        if healthcheck is not None:
+            await _run_healthcheck(runtime, healthcheck)
         return json.dumps({"harbor": content}, sort_keys=True, separators=(",", ":"))
 
     async def extract(runtime: Any) -> bytes:
