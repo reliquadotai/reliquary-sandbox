@@ -370,6 +370,12 @@ def test_a_health_check_runs_until_it_passes_and_its_start_period_does_not_count
     assert runtime.runs[0] == ["timeout", "30", "sh", "-c", "test -f /ready"] and len(runtime.runs) == 13
 
 
+def test_zero_retries_is_one_attempt_as_in_harbor():
+    assert len(check([0], {**HEALTH, "retries": 0, "start_period_sec": 0.0}).runs) == 1
+    with pytest.raises(EnvInfraError, match="1 times in a row"):
+        check([1, 0], {**HEALTH, "retries": 0, "start_period_sec": 0.0})
+
+
 def test_a_health_check_that_keeps_failing_fails_the_open():
     with pytest.raises(EnvInfraError, match="3 times in a row"):
         check([1] * 30, {**HEALTH, "start_period_sec": 0.0})
@@ -378,7 +384,7 @@ def test_a_health_check_that_keeps_failing_fails_the_open():
 @pytest.mark.parametrize("value, message", [
     ({"command": "x"}, "healthcheck is"),
     ({**HEALTH, "command": " "}, "healthcheck is"),
-    ({**HEALTH, "retries": 0}, "out of range"),
+    ({**HEALTH, "retries": -1}, "out of range"),
     ({**HEALTH, "timeout_sec": 99999}, "out of range"),
 ])
 def test_a_health_check_declaration_that_cannot_be_served_is_refused(value, message):
