@@ -183,7 +183,8 @@ class FakeBoxes:
                               len(data) > output_limit)
         return ExecResult(b"", b"unknown\n", 127, False, False)
 
-    def run_program(self, box_id, argv, *, timeout_s, output_limit, env, workdir, user):
+    def run_program(self, box_id, argv, *, timeout_s, output_limit, env, workdir, user,
+                    stop_after=False):
         self.helper_calls.append(("run_program", box_id, {"env": dict(env), "workdir": workdir,
                                                           "user": user}))
         return self.exec(box_id, argv, timeout_s=timeout_s, output_limit=output_limit, env=env,
