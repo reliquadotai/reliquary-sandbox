@@ -2,6 +2,13 @@
 
 On-demand code execution for miner workloads, agents, and evaluations. A self-hosted API creates isolated Linux containers, executes commands, exchanges files, and restores bounded workspace checkpoints. The Python SDK includes synchronous and asynchronous clients, typed models, bulk operations, retry handling, and the Connect RPC command format.
 
+The client half (the SDK, `attest`, `observation`, `episode_client`, `tool_routing`, the env identities, the verifiers
+bridge and the `reliquary-harness` distribution) lives in the public
+[reliquary-sandbox-client](https://github.com/reliquadotai/reliquary-sandbox-client); this repository holds the
+service (the distribution `reliquary-sandbox-gateway`) and depends on the client (the distribution `reliquary-sandbox`). Both install into the same Python packages: install the client first, and never this
+repository in editable mode on a gateway (an editable install does not record its files, so `env_package_of` cannot
+tell which distribution owns a module).
+
 The runtime uses Docker with gVisor `runsc`. It requires a dedicated Linux host with Docker and Linux 5.6 or newer. The controller requires tenant credentials and an approved image list, and refuses to create sandboxes when the required runtime is unavailable.
 
 ## Start locally on Linux

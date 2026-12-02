@@ -182,7 +182,7 @@ def main(argv: list[str] | None = None) -> int:
                 "entry": args.entry, "options": options, "split": args.split,
                 "repeat": args.repeat, "sample_size": args.sample_size, "fake": args.fake, "sample_salt_used": salt,
                 "file_tag": tag,
-                "sandbox_version": importlib.metadata.version("reliquary-sandbox"),
+                "sandbox_version": importlib.metadata.version("reliquary-sandbox-gateway"),
                 "finished_at": int(time.time())}
     text = json.dumps(document, indent=2, sort_keys=True)
     if args.out is not None:
