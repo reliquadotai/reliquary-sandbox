@@ -236,7 +236,8 @@ def test_a_judge_call_carries_our_key_its_model_is_checked_and_its_usage_recorde
     async def run():
         async def upstream(reader, writer):
             head = (await reader.readuntil(b"\r\n\r\n")).decode()
-            length = int(next(l.split(":")[1] for l in head.split("\r\n") if l.lower().startswith("content-length")))
+            length = int(next(line.split(":")[1] for line in head.split("\r\n")
+                              if line.lower().startswith("content-length")))
             seen["head"], seen["body"] = head, json.loads(await reader.readexactly(length))
             body = json.dumps({"choices": [{"message": {"content": "yes"}}],
                                "usage": {"prompt_tokens": 11, "completion_tokens": 3}}).encode()
