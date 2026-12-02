@@ -13,7 +13,10 @@ CMD ["python", "-c", "import time; time.sleep(2147483647)"]
 FROM ${PYTHON_IMAGE} AS controller-build
 ENV UV_LINK_MODE=copy UV_COMPILE_BYTECODE=1
 WORKDIR /app
-RUN pip install --no-cache-dir uv==0.11.10
+# git: the client (reliquary-sandbox) is a pinned git dependency. The build stage only; the controller has none.
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends git ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip install --no-cache-dir uv==0.11.10
 COPY pyproject.toml uv.lock ./
 COPY README.md LICENSE ./
 COPY LICENSES ./LICENSES
