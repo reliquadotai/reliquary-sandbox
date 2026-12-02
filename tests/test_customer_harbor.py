@@ -412,3 +412,21 @@ def test_a_shared_task_marks_its_start_before_its_health_check_so_its_setup_trav
 
     asyncio.run(task.prepare(Runtime()))
     assert ran == ["mark", "timeout"]
+
+
+def test_a_judged_task_calls_its_judge_through_the_proxy_never_with_a_key_of_its_own():
+    from reliquary_sandbox_verifiers.customer_harbor import (
+        JUDGE_KEY_PLACEHOLDER,
+        judge_name,
+        judged_env,
+    )
+    from reliquary_sandbox_verifiers.declaration import TaskDeclarationError
+
+    env = {"GA_JUDGE_URL": "https://router.huggingface.co/v1", "GA_JUDGE_MODEL": "m", "VERIFY_AGENT_JUDGE": "1"}
+    out = judged_env(env, {"url_env": "GA_JUDGE_URL", "key_env": "GA_JUDGE_KEY"})
+    assert judge_name("router.huggingface.co") == "judge-router-huggingface-co.internal"
+    assert out["GA_JUDGE_URL"] == "http://judge-router-huggingface-co.internal/v1"
+    assert out["GA_JUDGE_KEY"] == JUDGE_KEY_PLACEHOLDER and out["GA_JUDGE_MODEL"] == "m"
+    for bad in ({"url_env": "GA_JUDGE_MODEL", "key_env": "K"}, {"url_env": "GA_JUDGE_URL"}, "x"):
+        with pytest.raises(TaskDeclarationError):
+            judged_env(env, bad)

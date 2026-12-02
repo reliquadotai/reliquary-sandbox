@@ -50,6 +50,7 @@ import binascii
 import json
 import math
 import posixpath
+import re
 from types import SimpleNamespace
 from typing import Any
 
@@ -265,6 +266,29 @@ def _overlaps(root: str, reserved: str) -> bool:
         or root.startswith(reserved + "/")
 
 
+JUDGE_KEY_PLACEHOLDER = "via-reliquary-judge"
+"""What a judged task's key variable holds in its grading box: the egress proxy adds our key itself."""
+
+
+def judge_name(host: str) -> str:
+    """The internal name a grading box calls an LLM API host by, through the egress proxy's judge."""
+    return "judge-" + re.sub(r"[^a-z0-9]+", "-", host.lower()).strip("-") + ".internal"
+
+
+def judged_env(env: dict[str, str], judge: Any) -> dict[str, str]:
+    """A judged task's grading environment: its judge URL variable pointing at the proxy's judge (same path, plain
+    HTTP through HTTP_PROXY), its key variable a placeholder. TaskDeclarationError on a malformed ``judge``."""
+    if not isinstance(judge, dict) or set(judge) != {"url_env", "key_env"}:
+        raise TaskDeclarationError("judge is {url_env, key_env}")
+    url_env, key_env = judge["url_env"], judge["key_env"]
+    url = env.get(url_env)
+    if not isinstance(key_env, str) or not key_env or not isinstance(url, str) or not url.startswith("https://"):
+        raise TaskDeclarationError("judge.url_env names an https URL of the task's verifier_env")
+    rest = url[len("https://"):]
+    host, _, path = rest.partition("/")
+    return {**env, url_env: f"http://{judge_name(host)}/{path}", key_env: JUDGE_KEY_PLACEHOLDER}
+
+
 def task_from_harbor(declared: dict, *, defaults: BridgeDefaults = BridgeDefaults(),
                      tools: tuple[str, ...] = DEFAULT_TOOLS) -> SandboxTask:
     """The SandboxTask serving one frozen Harbor declaration (TaskDeclarationError when it cannot be)."""
@@ -287,6 +311,8 @@ def task_from_harbor(declared: dict, *, defaults: BridgeDefaults = BridgeDefault
         raise TaskDeclarationError(f"the task's tests are a gzipped tar of at most {MAX_TESTS_BYTES} bytes")
     env = _literal_env(declared.get("env"), "env")
     verifier_env = _literal_env(declared.get("verifier_env"), "verifier_env")
+    if declared.get("judge") is not None:  # graded by an LLM judge: called through the egress proxy, our key
+        verifier_env = judged_env(verifier_env, declared["judge"])
     collect = declared.get("collect") or []
     network = _network(declared.get("network"))
     healthcheck = _healthcheck(declared.get("healthcheck"))

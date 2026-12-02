@@ -84,3 +84,23 @@ Measured on a Targon cpu-medium VM (xfs loop, runsc, 2026-11-13):
 - With the inode limit at 20,000, file creation stopped at 19,980 (ENOSPC).
 - With caps of 50 MiB/s write and 100 MiB/s read, `dd` measured 49.7 MB/s (fsync), 77 MB/s (`oflag=direct`, which gVisor buffers) and 105 MB/s (read). Uncapped: 571 / 791 MB/s.
 - API limits: one key got 11 of 40 requests through (burst 10), one address 39 of 60 (burst 30). A spoofed `X-Forwarded-For` prefix was ignored.
+
+## Judges (LLM APIs a grading box calls)
+
+A task graded by an LLM judge (a Harbor declaration's `judge`: the variables holding the judge's URL and key)
+calls `http://judge-<api host>.internal/<path>` instead of the API, with a placeholder key. The egress proxy's
+`judges` maps that internal name to the API and holds OUR key, read from a file the box never sees:
+
+```json
+"judges": {
+  "judge-router-huggingface-co.internal": {
+    "upstream": "https://router.huggingface.co", "key_file": "/etc/reliquary-sandbox/judges/hf.key",
+    "models": ["thinkingmachines/Inkling"], "max_calls_per_window": 200, "max_output_tokens": 8192
+  }
+},
+"profiles": {"packages": {"hosts": [...], "judges": ["judge-router-huggingface-co.internal"]}}
+```
+
+Per call: the body must be a JSON object naming an allowed model, its output tokens are capped, a box has a call
+budget per window, our key replaces whatever `Authorization` the box sent, and the log line records the model and
+the usage the API reported (the judge's cost, per episode).

@@ -226,3 +226,56 @@ def test_total_rate_slows_every_source():
             mod.asyncio.sleep = real
         return slept
     assert asyncio.run(run()) == [1.0]
+
+
+def test_a_judge_call_carries_our_key_its_model_is_checked_and_its_usage_recorded(tmp_path):
+    from reliquary_sandbox_service.egress_proxy import Judge, load_judges
+
+    seen = {}
+
+    async def run():
+        async def upstream(reader, writer):
+            head = (await reader.readuntil(b"\r\n\r\n")).decode()
+            length = int(next(l.split(":")[1] for l in head.split("\r\n") if l.lower().startswith("content-length")))
+            seen["head"], seen["body"] = head, json.loads(await reader.readexactly(length))
+            body = json.dumps({"choices": [{"message": {"content": "yes"}}],
+                               "usage": {"prompt_tokens": 11, "completion_tokens": 3}}).encode()
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                         + str(len(body)).encode() + b"\r\n\r\n" + body)
+            await writer.drain()
+            writer.close()
+        up, up_port = await _upstream(upstream)
+        judge = Judge("judge.reliquary.internal", f"http://judge.test:{up_port}", "sk-ours", ("m1",),
+                      max_calls_per_window=2, max_output_tokens=100)
+        profile = Profile("packages", ("pypi.org",), judges=("judge.reliquary.internal",))
+        proxy = LocalProxy({"packages": profile}, judges={judge.name: judge})
+        server, port = await _proxy(proxy, profile)
+
+        def post(model, **extra):
+            body = json.dumps({"model": model, "messages": [], **extra}).encode()
+            return _request(port, b"POST http://judge.reliquary.internal/v1/chat/completions HTTP/1.1\r\n"
+                                  b"Host: judge.reliquary.internal\r\nAuthorization: Bearer stolen\r\n"
+                                  b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+        ok = await post("m1", max_tokens=5000)
+        refused = await post("other")
+        spent = [await post("m1"), await post("m1")]
+        server.close()
+        up.close()
+        return ok, refused, spent, proxy.records
+    ok, refused, spent, records = asyncio.run(run())
+    assert ok.startswith(b"HTTP/1.1 200") and b'"yes"' in ok
+    assert "Authorization: Bearer sk-ours" in seen["head"] and "stolen" not in seen["head"]
+    assert seen["head"].startswith("POST /v1/chat/completions HTTP/1.1") and seen["body"]["max_tokens"] == 100
+    assert b"403" in refused.split(b"\r\n")[0] and b"429" in spent[1].split(b"\r\n")[0]
+    assert records[0]["usage"] == {"input": 11, "output": 3} and records[0]["model"] == "m1"
+    assert records[1]["verdict"] == "judge_model_not_allowed"
+
+    key = tmp_path / "key"
+    key.write_text("sk-file\n")
+    profiles = {"packages": Profile("packages", ("pypi.org",), judges=("judge.reliquary.internal",))}
+    judges = load_judges({"judges": {"judge.reliquary.internal": {"upstream": "https://router.example",
+                                                                  "key_file": str(key), "models": ["m1"]}}},
+                         profiles)
+    assert judges["judge.reliquary.internal"].key == "sk-file"
+    with pytest.raises(ValueError, match="undefined judges"):
+        load_judges({}, profiles)
