@@ -6,16 +6,16 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 dependencies = [
-  "reliquary-sandbox @ git+https://github.com/reliquadotai/reliquary-sandbox-client.git@4ed09e976f960966c8526faaa0017fed46bfcc1f",
+  "reliquary-sandbox @ git+https://github.com/reliquadotai/reliquary-sandbox-client.git@1fa9e9ab79e88e655d837566bd74a5a8a5dc9ec4",
   "httpx>=0.25.0,<1", "pydantic>=2.0.0,<3", "aiofiles>=23.0.0",
   "tenacity>=8.0.0,<10", "connectrpc>=0.11.1,<0.12", "protobuf>=6.31.1,<8",
   "pyqwest>=0.6.0,<1", "certifi", "cryptography>=50.0.2,<51",
 ]
 [project.optional-dependencies]
 service = ["fastapi>=0.115,<1", "uvicorn[standard]>=0.30,<1", "docker>=7,<8", "pydantic-settings>=2,<3", "python-multipart>=0.0.20"]
-verifiers = ["reliquary-sandbox[verifiers] @ git+https://github.com/reliquadotai/reliquary-sandbox-client.git@4ed09e976f960966c8526faaa0017fed46bfcc1f"]
+verifiers = ["reliquary-sandbox[verifiers] @ git+https://github.com/reliquadotai/reliquary-sandbox-client.git@1fa9e9ab79e88e655d837566bd74a5a8a5dc9ec4"]
 dev = ["pytest>=8,<10", "pytest-asyncio>=0.23,<2", "ruff>=0.13,<1", "build>=1,<2",
-       "reliquary-harness @ git+https://github.com/reliquadotai/reliquary-sandbox-client.git@4ed09e976f960966c8526faaa0017fed46bfcc1f#subdirectory=harness"]
+       "reliquary-harness @ git+https://github.com/reliquadotai/reliquary-sandbox-client.git@1fa9e9ab79e88e655d837566bd74a5a8a5dc9ec4#subdirectory=harness"]
 [project.scripts]
 reliquary-sandbox-conformance = "reliquary_sandbox_service.episodes.conformance_cli:main"
 reliquary-sandbox-reference-sweep = "reliquary_sandbox_service.episodes.reference_sweep:main"
