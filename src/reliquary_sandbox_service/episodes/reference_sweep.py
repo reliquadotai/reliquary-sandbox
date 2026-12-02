@@ -166,7 +166,7 @@ def _execute(args: argparse.Namespace) -> int:
     images = sorted({registry.resolve(ENV, args.split, i).task.image for i in swept})
     meta = {"entry": args.entry, "options": options, "split": args.split, "fake": args.fake,
             "ran": len(swept), "skipped": len(indices) - len(swept),
-            "sandbox_version": importlib.metadata.version("reliquary-sandbox"),
+            "sandbox_version": importlib.metadata.version("reliquary-sandbox-gateway"),
             "provenance": provenance(args, busybox_sha256=busybox_sha256)}
     results: list[SweepResult] = []
     with args.out.open("w") as out:

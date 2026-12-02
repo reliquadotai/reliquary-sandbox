@@ -1,12 +1,12 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.11"
 resolution-markers = [
     "python_full_version >= '3.14' and sys_platform == 'win32'",
     "python_full_version >= '3.14' and sys_platform != 'win32'",
     "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'win32'",
-    "python_full_version < '3.12' and sys_platform == 'win32'",
     "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform != 'win32'",
+    "python_full_version < '3.12' and sys_platform == 'win32'",
     "python_full_version < '3.12' and sys_platform != 'win32'",
 ]
 
@@ -2862,9 +2862,14 @@ wheels = [
 ]
 
 [[package]]
+name = "reliquary-harness"
+version = "0.1.0"
+source = { git = "https://github.com/reliquadotai/reliquary-sandbox-client.git?subdirectory=harness&rev=370802b873298dea38a2a192a57b36f3b3eab7d8#370802b873298dea38a2a192a57b36f3b3eab7d8" }
+
+[[package]]
 name = "reliquary-sandbox"
 version = "0.1.0"
-source = { editable = "." }
+source = { git = "https://github.com/reliquadotai/reliquary-sandbox-client.git?rev=370802b873298dea38a2a192a57b36f3b3eab7d8#370802b873298dea38a2a192a57b36f3b3eab7d8" }
 dependencies = [
     { name = "aiofiles" },
     { name = "certifi" },
@@ -2878,10 +2883,33 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+verifiers = [
+    { name = "verifiers" },
+]
+
+[[package]]
+name = "reliquary-sandbox-gateway"
+version = "0.1.0"
+source = { editable = "." }
+dependencies = [
+    { name = "aiofiles" },
+    { name = "certifi" },
+    { name = "connectrpc" },
+    { name = "cryptography" },
+    { name = "httpx" },
+    { name = "protobuf" },
+    { name = "pydantic" },
+    { name = "pyqwest" },
+    { name = "reliquary-sandbox" },
+    { name = "tenacity" },
+]
+
+[package.optional-dependencies]
 dev = [
     { name = "build" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
+    { name = "reliquary-harness" },
     { name = "ruff" },
 ]
 service = [
@@ -2892,7 +2920,7 @@ service = [
     { name = "uvicorn", extra = ["standard"] },
 ]
 verifiers = [
-    { name = "verifiers" },
+    { name = "reliquary-sandbox", extra = ["verifiers"] },
 ]
 
 [package.metadata]
@@ -2912,10 +2940,12 @@ requires-dist = [
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8,<10" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.23,<2" },
     { name = "python-multipart", marker = "extra == 'service'", specifier = ">=0.0.20" },
+    { name = "reliquary-harness", marker = "extra == 'dev'", git = "https://github.com/reliquadotai/reliquary-sandbox-client.git?subdirectory=harness&rev=370802b873298dea38a2a192a57b36f3b3eab7d8" },
+    { name = "reliquary-sandbox", git = "https://github.com/reliquadotai/reliquary-sandbox-client.git?rev=370802b873298dea38a2a192a57b36f3b3eab7d8" },
+    { name = "reliquary-sandbox", extras = ["verifiers"], marker = "extra == 'verifiers'", git = "https://github.com/reliquadotai/reliquary-sandbox-client.git?rev=370802b873298dea38a2a192a57b36f3b3eab7d8" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.13,<1" },
     { name = "tenacity", specifier = ">=8.0.0,<10" },
     { name = "uvicorn", extras = ["standard"], marker = "extra == 'service'", specifier = ">=0.30,<1" },
-    { name = "verifiers", marker = "extra == 'verifiers'", git = "https://github.com/PrimeIntellect-ai/verifiers.git?rev=b2e4e8157783b2c0dffc7821044c87f29f1c3ccf" },
 ]
 provides-extras = ["service", "verifiers", "dev"]
 
