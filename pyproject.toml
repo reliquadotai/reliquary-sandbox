@@ -40,3 +40,6 @@ select = ["E", "F", "I", "E301", "E302", "E303", "E304", "E305", "E306"]
 preview = true
 explicit-preview-rules = true
 ignore = ["E501"]
+[tool.ruff.lint.isort]
+# The client's packages, installed next to this repository's modules.
+known-first-party = ["reliquary_sandbox", "reliquary_sandbox_service", "reliquary_sandbox_verifiers"]
