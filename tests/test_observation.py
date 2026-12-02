@@ -146,8 +146,9 @@ def test_refused_calls_take_no_position_in_the_turn():
 
 def test_the_tools_version_is_checked():
     ob.require_tools_version("reliquary-tools/1")
+    ob.require_tools_version("reliquary-tools/2")   # an env server's episode (step), rendered as /1
     with pytest.raises(ob.UnsupportedToolsVersion):
-        ob.require_tools_version("reliquary-tools/2")
+        ob.require_tools_version("reliquary-tools/3")
 
 
 def test_the_gateway_agrees_with_the_renderer_on_its_limits_and_version():

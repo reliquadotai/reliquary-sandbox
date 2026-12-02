@@ -2864,12 +2864,12 @@ wheels = [
 [[package]]
 name = "reliquary-harness"
 version = "0.1.0"
-source = { git = "https://github.com/reliquadotai/reliquary-sandbox-client.git?subdirectory=harness&rev=370802b873298dea38a2a192a57b36f3b3eab7d8#370802b873298dea38a2a192a57b36f3b3eab7d8" }
+source = { git = "https://github.com/reliquadotai/reliquary-sandbox-client.git?subdirectory=harness&rev=4ed09e976f960966c8526faaa0017fed46bfcc1f#4ed09e976f960966c8526faaa0017fed46bfcc1f" }
 
 [[package]]
 name = "reliquary-sandbox"
 version = "0.1.0"
-source = { git = "https://github.com/reliquadotai/reliquary-sandbox-client.git?rev=370802b873298dea38a2a192a57b36f3b3eab7d8#370802b873298dea38a2a192a57b36f3b3eab7d8" }
+source = { git = "https://github.com/reliquadotai/reliquary-sandbox-client.git?rev=4ed09e976f960966c8526faaa0017fed46bfcc1f#4ed09e976f960966c8526faaa0017fed46bfcc1f" }
 dependencies = [
     { name = "aiofiles" },
     { name = "certifi" },
@@ -2940,9 +2940,9 @@ requires-dist = [
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8,<10" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.23,<2" },
     { name = "python-multipart", marker = "extra == 'service'", specifier = ">=0.0.20" },
-    { name = "reliquary-harness", marker = "extra == 'dev'", git = "https://github.com/reliquadotai/reliquary-sandbox-client.git?subdirectory=harness&rev=370802b873298dea38a2a192a57b36f3b3eab7d8" },
-    { name = "reliquary-sandbox", git = "https://github.com/reliquadotai/reliquary-sandbox-client.git?rev=370802b873298dea38a2a192a57b36f3b3eab7d8" },
-    { name = "reliquary-sandbox", extras = ["verifiers"], marker = "extra == 'verifiers'", git = "https://github.com/reliquadotai/reliquary-sandbox-client.git?rev=370802b873298dea38a2a192a57b36f3b3eab7d8" },
+    { name = "reliquary-harness", marker = "extra == 'dev'", git = "https://github.com/reliquadotai/reliquary-sandbox-client.git?subdirectory=harness&rev=4ed09e976f960966c8526faaa0017fed46bfcc1f" },
+    { name = "reliquary-sandbox", git = "https://github.com/reliquadotai/reliquary-sandbox-client.git?rev=4ed09e976f960966c8526faaa0017fed46bfcc1f" },
+    { name = "reliquary-sandbox", extras = ["verifiers"], marker = "extra == 'verifiers'", git = "https://github.com/reliquadotai/reliquary-sandbox-client.git?rev=4ed09e976f960966c8526faaa0017fed46bfcc1f" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.13,<1" },
     { name = "tenacity", specifier = ">=8.0.0,<10" },
     { name = "uvicorn", extras = ["standard"], marker = "extra == 'service'", specifier = ">=0.30,<1" },

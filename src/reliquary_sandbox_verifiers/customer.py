@@ -253,6 +253,10 @@ def sandbox_task(split: str, index: int) -> SandboxTask:
         raise TaskDeclarationError(str(exc)) from None
     if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(tasks):
         raise TaskDeclarationError(f"customer version {split} serves no task {index}")
+    if image is None and tasks[index].get("format") == "openenv":  # an env server, played over its /ws
+        from .customer_openenv import task_from_openenv
+
+        return task_from_openenv(tasks[index])
     if image is None:  # a Harbor version: each task names its image and grades with its own tests
         from .customer_harbor import task_from_harbor
 

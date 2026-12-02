@@ -54,7 +54,7 @@ from reliquary_sandbox.attest import (
 )
 from reliquary_sandbox.attest.records import STATUS_BOX_FAILED
 from reliquary_sandbox.episode_task import SandboxTask
-from reliquary_sandbox.observation import MAX_ARGUMENT_BYTES
+from reliquary_sandbox.observation import MAX_ARGUMENT_BYTES, tools_version
 from reliquary_sandbox_service.settings import approved_episode_images
 
 from ..settings import egress_env, transcript_reserve_bytes
@@ -78,7 +78,7 @@ from .store import (
     dump_record,
     transcript_frame_bytes,
 )
-from .tools import TOOLS_VERSION, run_tool
+from .tools import run_tool
 
 _log = logging.getLogger(__name__)
 
@@ -592,7 +592,7 @@ class EpisodeManager:
         episode["last_at"] = at
         body = OpenBody(i=0, session_id=claims.session_id, machine_id=self.settings.machine_id,
                         token_sha256=episode["token_sha256"], image=claims.image, env=claims.env,
-                        env_package=env_package, tools_version=TOOLS_VERSION,
+                        env_package=env_package, tools_version=tools_version(task.tools),
                         tools=tuple(sorted(set(task.tools))),
                         setup_output_sha256=sha256_hex(setup_output.encode("utf-8", "replace")),
                         budgets=claims.budgets, at=at)
