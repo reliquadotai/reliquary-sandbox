@@ -1,4 +1,9 @@
-"""The `bash` and `edit` tools, executed in the agent's box.
+"""The `bash`, `edit` and `step` tools, executed in the agent's box.
+
+`step` (tools version reliquary-tools/2, an OpenEnv task's only tool) sends its arguments as one action to the
+env server through the bridge the task started at prepare (`customer_openenv`); its output is the server's
+answer as canonical JSON, its exit code 1 for an action the server refused (the episode goes on), 2 or more
+when the server or the bridge failed.
 
 Versioned by TOOLS_VERSION (copied into record 0). Semantics follow the
 verifiers bash harness (`bash` returns stdout followed by stderr; `edit`
@@ -66,6 +71,15 @@ def run_tool(boxes: Any, box_id: str, task: SandboxTask, tool: str, arguments: d
              timeout_s: float, output_cap: int, edit_max_bytes: int) -> ToolOutcome:
     if tool not in task.tools:
         return _error(f"error: unknown tool {tool!r}", 127)
+    if tool == "step":
+        from reliquary_sandbox_verifiers.customer_openenv import step_command
+
+        if not isinstance(arguments, dict):
+            return _error("error: arguments must be an object")
+        result = boxes.bash(box_id, uuid.uuid4().hex, step_command(arguments), timeout_s=timeout_s,
+                            output_limit=output_cap, env={}, workdir=task.workdir, user=task.user)
+        output, truncated = assemble_output(result.stdout, result.stderr, output_cap, result.truncated)
+        return ToolOutcome(output, result.exit_code, truncated, result.timed_out)
     if tool == "bash":
         problem = _strings(arguments, ("command",))
         if problem:

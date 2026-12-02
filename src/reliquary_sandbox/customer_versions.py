@@ -20,6 +20,8 @@ CUSTOMER_IMAGE_PREFIX = "registry.reliqua.ai/customer-envs/"
 # A Harbor version (record `format: "harbor"`) names one image per task: the task's own environment, mirrored or
 # built into our registry under this prefix. Its record names none.
 HARBOR_IMAGE_PREFIX = "registry.reliqua.ai/harbor/"
+# An OpenEnv server version's image (a task declaration of format "openenv"): built from its repository by us.
+ENVS_IMAGE_PREFIX = "registry.reliqua.ai/envs/"
 _DIGEST = re.compile(r"[^@\s]+@sha256:[0-9a-f]{64}")
 VERSION = re.compile(r"(?P<account>[A-Za-z0-9][A-Za-z0-9_-]{0,127})/(?P<name>[a-z0-9][a-z0-9-]{0,62})"
                      r"@(?P<sha256>[0-9a-f]{64})")
@@ -60,7 +62,11 @@ class CustomerVersions:
     @staticmethod
     def task_image(declared: dict, field: str = "image") -> str:
         image = declared.get(field) if isinstance(declared, dict) else None
-        if not isinstance(image, str) or not image.startswith(HARBOR_IMAGE_PREFIX) or not _DIGEST.fullmatch(image):
+        openenv = isinstance(declared, dict) and declared.get("format") == "openenv"
+        prefix = ENVS_IMAGE_PREFIX if openenv else HARBOR_IMAGE_PREFIX
+        if not isinstance(image, str) or not image.startswith(prefix) or not _DIGEST.fullmatch(image):
+            if openenv:
+                raise CustomerVersionError(f"an OpenEnv task's {field} is not one of our env server images")
             raise CustomerVersionError(f"a Harbor task's {field} is not one of our mirrored task images")
         return image
 
@@ -136,4 +142,4 @@ def approved_images(root: str | os.PathLike | None, *, clock=time.monotonic) -> 
     return list(images)
 
 
-__all__ = ["CUSTOMER_IMAGE_PREFIX", "HARBOR_IMAGE_PREFIX", "CustomerVersionError", "CustomerVersions", "VERSION", "approved_images"]
+__all__ = ["CUSTOMER_IMAGE_PREFIX", "ENVS_IMAGE_PREFIX", "HARBOR_IMAGE_PREFIX", "CustomerVersionError", "CustomerVersions", "VERSION", "approved_images"]
