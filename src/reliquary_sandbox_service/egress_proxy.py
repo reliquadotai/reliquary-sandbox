@@ -20,6 +20,12 @@ firewall). Per request:
 * One JSON line per connection: source, profile, method, host, port, URL (plain HTTP),
   verdict, bytes each way, seconds. The gateway logs each online box's address, so a
   line maps to its episode.
+* A judge (`judges`, offered by a profile's `judges`): a plain-HTTP absolute-URI `POST`
+  to the judge's internal name (`http://judge.reliquary.internal/v1/...`) is sent over
+  HTTPS to its upstream with OUR key, which the box never holds: the model must be one
+  the judge allows, a call's output tokens are capped, a source (one box) has a call
+  budget per window, and the line records the model and the usage the upstream
+  reported, which bills the judge per episode.
 """
 
 from __future__ import annotations
@@ -65,6 +71,8 @@ class Profile:
     hosts: tuple[str, ...]
     ports: tuple[int, ...] = (80, 443)
     rewrites: tuple[tuple[str, str], ...] = ()
+    judges: tuple[str, ...] = ()
+    """The judges (their internal names) this profile's boxes may call."""
 
     def allows(self, host: str, port: int) -> bool:
         host = host.lower().rstrip(".")
@@ -83,6 +91,36 @@ class Profile:
             if url.startswith(prefix):
                 return target + url[len(prefix):]
         return url
+
+
+@dataclass(frozen=True)
+class Judge:
+    """An LLM API a grading box may call through the proxy, with our key."""
+    name: str                          # the internal host a box names (judge.reliquary.internal)
+    upstream: str                      # https://router.huggingface.co
+    key: str = field(repr=False)
+    models: tuple[str, ...] = ()
+    max_calls_per_window: int = 200
+    max_body_bytes: int = 4 * 1024 * 1024
+    max_response_bytes: int = 16 * 1024 * 1024
+    max_output_tokens: int = 8192
+
+
+_TOKEN_FIELDS = ("max_tokens", "max_completion_tokens", "max_output_tokens")
+
+
+def _usage(body: bytes) -> dict[str, int]:
+    try:
+        usage = json.loads(body).get("usage") or {}
+    except (ValueError, AttributeError):
+        return {}
+    out = {}
+    for ours, theirs in (("input", ("prompt_tokens", "input_tokens")),
+                         ("output", ("completion_tokens", "output_tokens"))):
+        found = next((usage[k] for k in theirs if isinstance(usage.get(k), int)), None)
+        if found is not None:
+            out[ours] = found
+    return out
 
 
 def _is_ip_literal(host: str) -> bool:
@@ -122,8 +160,11 @@ class Refused(Exception):
 
 class EgressProxy:
     def __init__(self, profiles: dict[str, Profile], limits: Limits = Limits(), *,
-                 sources: list[str] = (), log_path: str | None = None, clock=time.monotonic):
+                 sources: list[str] = (), log_path: str | None = None, clock=time.monotonic,
+                 judges: dict[str, Judge] | None = None):
         self.profiles = profiles
+        self.judges = dict(judges or {})
+        self._judge_calls: dict[tuple[str, str], list[float]] = {}
         self.limits = limits
         self.allowed_sources = [ipaddress.ip_network(s) for s in sources]
         self.clock = clock
@@ -224,6 +265,8 @@ class EgressProxy:
             entry["method"] = method
             if method == "CONNECT":
                 await self._tunnel(profile, source, target, reader, writer, entry)
+            elif method == "POST" and urlsplit(target).hostname in profile.judges:
+                await self._judge(profile, source, target, headers, reader, writer, entry)
             elif method in ("GET", "HEAD"):
                 await self._forward(profile, source, method, target, headers, writer, entry)
             else:
@@ -313,6 +356,72 @@ class EgressProxy:
         finally:
             up_writer.close()
 
+    async def _judge(self, profile, source, target, headers, reader, writer, entry) -> None:
+        """One judge call: the body checked (an object naming an allowed model, its output capped), sent with our
+        key to the judge's upstream, the answer returned whole and its usage recorded."""
+        parts = urlsplit(target)
+        judge = self.judges.get(parts.hostname or "")
+        entry.update(judge=parts.hostname, host=parts.hostname)
+        if judge is None or parts.scheme != "http":
+            raise Refused(403, "judge_not_offered")
+        now, key = self.clock(), (entry["src"], judge.name)
+        calls = [t for t in self._judge_calls.get(key, ()) if now - t < self.limits.window_s]
+        if len(calls) >= judge.max_calls_per_window:
+            raise Refused(429, "judge_budget_spent")
+        length = next((int(v) for k, v in headers if k.lower() == "content-length" and v.strip().isdigit()), None)
+        if length is None or length > judge.max_body_bytes:
+            raise Refused(413, "judge_body_too_large" if length else "judge_length_required")
+        raw = await asyncio.wait_for(reader.readexactly(length), self.limits.idle_timeout_s)
+        try:
+            body = json.loads(raw)
+        except ValueError:
+            raise Refused(400, "judge_body_not_json") from None
+        if not isinstance(body, dict):
+            raise Refused(400, "judge_body_not_json")
+        model = body.get("model")
+        if judge.models and model not in judge.models:
+            entry["model"] = str(model)[:128]
+            raise Refused(403, "judge_model_not_allowed")
+        for field_name in _TOKEN_FIELDS:
+            if isinstance(body.get(field_name), int) and body[field_name] > judge.max_output_tokens:
+                body[field_name] = judge.max_output_tokens
+        if not any(isinstance(body.get(f), int) for f in _TOKEN_FIELDS):
+            body["max_tokens"] = judge.max_output_tokens
+        payload = json.dumps(body).encode()
+        calls.append(now)
+        self._judge_calls[key] = calls
+        upstream = urlsplit(judge.upstream)
+        tls = upstream.scheme == "https"
+        host, port = upstream.hostname, upstream.port or (443 if tls else 80)
+        reach = Profile(f"judge:{judge.name}", (host,), (port,))
+        up_reader, up_writer = await self._open(reach, host, port, entry, tls=tls)
+        try:
+            path = upstream.path.rstrip("/") + (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+            lines = [f"POST {path} HTTP/1.1", f"Host: {upstream.netloc}",
+                     f"Authorization: Bearer {judge.key}", "Content-Type: application/json",
+                     f"Content-Length: {len(payload)}", "Accept: application/json", "Connection: close"]
+            up_writer.write(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1") + payload)
+            await up_writer.drain()
+            entry["up"] += len(payload)
+            answer = await asyncio.wait_for(up_reader.read(judge.max_response_bytes + 1),
+                                            self.limits.idle_timeout_s)
+            while not up_reader.at_eof() and len(answer) <= judge.max_response_bytes:
+                more = await asyncio.wait_for(up_reader.read(CHUNK), self.limits.idle_timeout_s)
+                if not more:
+                    break
+                answer += more
+            if len(answer) > judge.max_response_bytes:
+                raise Refused(502, "judge_answer_too_large")
+            await self._charge(source, len(answer))
+            entry["down"] += len(answer)
+            head, _, rest = answer.partition(b"\r\n\r\n")
+            entry.update(model=str(model)[:128], usage=_usage(rest), status=head.split(b" ", 2)[1:2][0].decode()
+                         if head.count(b" ") else "?")
+            writer.write(answer)
+            await writer.drain()
+        finally:
+            up_writer.close()
+
     async def _pipe(self, source, reader, writer, entry, direction) -> None:
         try:
             while True:
@@ -393,7 +502,8 @@ def load_config(raw: dict[str, Any]) -> tuple[dict[str, Profile], Limits, list[t
         if any(not f.startswith("http://") or not t.startswith(("http://", "https://"))
                for f, t in rewrites):
             raise ValueError(f"profile {name}: rewrites map http:// prefixes")
-        profiles[name] = Profile(name, hosts, tuple(spec.get("ports", (80, 443))), rewrites)
+        profiles[name] = Profile(name, hosts, tuple(spec.get("ports", (80, 443))), rewrites,
+                                 tuple(spec.get("judges", ())))
     listen = [(item["host"], int(item["port"]), item["profile"]) for item in raw["listen"]]
     if any(profile not in profiles for _, _, profile in listen):
         raise ValueError("a listener names an unknown profile")
@@ -401,9 +511,32 @@ def load_config(raw: dict[str, Any]) -> tuple[dict[str, Profile], Limits, list[t
     return profiles, limits, listen, list(raw.get("sources", ())), raw.get("log")
 
 
+def load_judges(raw: dict[str, Any], profiles: dict[str, Profile]) -> dict[str, Judge]:
+    """``judges``: {internal name: {upstream (https://...), key_file, models, caps}}. The key is read from its file
+    (0600, never in the config); every judge a profile offers must be defined."""
+    judges = {}
+    for name, spec in (raw.get("judges") or {}).items():
+        if not name.endswith(".internal") or _is_ip_literal(name):
+            raise ValueError(f"judge {name}: its name is an internal host (*.internal)")
+        if not str(spec["upstream"]).startswith("https://"):
+            raise ValueError(f"judge {name}: its upstream is https://")
+        with open(spec["key_file"]) as handle:
+            key = handle.read().strip()
+        if not key:
+            raise ValueError(f"judge {name}: its key file is empty")
+        caps = {k: int(spec[k]) for k in ("max_calls_per_window", "max_body_bytes", "max_response_bytes",
+                                          "max_output_tokens") if k in spec}
+        judges[name] = Judge(name, spec["upstream"].rstrip("/"), key, tuple(spec.get("models", ())), **caps)
+    missing = sorted({j for p in profiles.values() for j in p.judges} - set(judges))
+    if missing:
+        raise ValueError(f"profiles offer undefined judges: {missing}")
+    return judges
+
+
 async def serve(raw: dict[str, Any]) -> None:
     profiles, limits, listen, sources, log_path = load_config(raw)
-    proxy = EgressProxy(profiles, limits, sources=sources, log_path=log_path)
+    proxy = EgressProxy(profiles, limits, sources=sources, log_path=log_path,
+                        judges=load_judges(raw, profiles))
     servers = []
     for host, port, name in listen:
         profile = profiles[name]
