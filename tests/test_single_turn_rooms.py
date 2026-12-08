@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import gzip
+import hashlib
 import json
 import os
 import subprocess
@@ -204,3 +205,30 @@ def test_a_tag_is_refused_and_ids_must_be_unique():
     rooms.start()
     with pytest.raises(ValueError, match="unique"):
         rooms.grade([Answer("a", "toy", 0, "x")] * 2)
+
+
+def test_the_room_grader_reports_what_is_installed_without_importing_it(tmp_path):
+    (tmp_path / "toy_env").mkdir()
+    (tmp_path / "toy_env" / "__init__.py").write_text("raise SystemExit('imported')\n")
+    artifact = {"schema": "x", "environment": "toy", "files": {"b": "2", "a": "1"}, "note": "é"}
+    (tmp_path / "toy_env" / "artifact.json").write_text(json.dumps(artifact, indent=2))
+    (tmp_path / "toy_env-0.3.dist-info").mkdir()
+    (tmp_path / "toy_env-0.3.dist-info" / "METADATA").write_text("Metadata-Version: 2.1\nName: toy-env\nVersion: 0.3\n")
+    source = {"toy": {"repo": "https://github.com/reliquadotai/reliquary-environments.git", "commit": "c" * 40,
+                      "subdirectory": "environments/x/toy_env", "wheel_sha256": "d" * 64}}
+    (tmp_path / "provenance.json").write_text(json.dumps(source))
+    env = {**os.environ, "RQ_GRADER_PROVENANCE": str(tmp_path / "provenance.json"),
+           "PYTHONPATH": f"{tmp_path}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"}
+
+    def run(resource):
+        return subprocess.run([sys.executable, room_grader.__file__, "manifest", "toy-env", resource], env=env,
+                              capture_output=True, text=True, cwd=tmp_path)
+
+    out = run("toy_env/artifact.json")
+    assert out.returncode == 0, out.stderr
+    got = json.loads(out.stdout)
+    canonical = json.dumps(artifact, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    assert got == {"distribution": "toy-env", "version": "0.3", "provenance": source,
+                   "artifact_sha256": hashlib.sha256(canonical.encode()).hexdigest()}
+    for bad in ("../etc/artifact.json", "artifact.json", "toy_env/missing.json"):
+        assert run(bad).returncode != 0

@@ -3,6 +3,10 @@
     python room_grader.py serve SOCKET     the warm process (started once per room, detached)
     python room_grader.py pipe SOCKET      one batch: stdin is base64 of gzip of JSON lines, stdout the results
     python room_grader.py ping SOCKET      exit 0 once the warm process answers
+    python room_grader.py manifest DIST RESOURCE
+                                           what is installed: the digest of DIST's artifact RESOURCE (as Catalyst
+                                           checks an external package before importing it) and the image's
+                                           provenance (PROVENANCE_FILE: where each env package was built from)
 
 The envs come from ENVS_FILE (``{"env name": "module:Class"}``, the packages' replay entrypoints). Every worker
 process loads all of them before the socket opens, so the first batch pays no import. A batch line is
@@ -24,6 +28,7 @@ import threading
 import time
 
 ENVS_FILE = os.environ.get("RQ_GRADER_ENVS", "/opt/grader/envs.json")
+PROVENANCE_FILE = os.environ.get("RQ_GRADER_PROVENANCE", "/opt/grader/provenance.json")
 CONNECT_S = 120.0
 _backends: dict = {}
 _pool = None
@@ -132,8 +137,38 @@ def _ask(path: str, request: dict, connect_s: float = CONNECT_S) -> bytes:
     return answer
 
 
+def manifest(distribution: str, resource: str) -> dict:
+    """``{"distribution", "version", "artifact_sha256", "provenance"}``. The digest is sha256 of the artifact's
+    canonical JSON, Catalyst's ``environment_manifest_sha256`` (``agentic.external.verify_external_artifact``);
+    nothing of the package is imported."""
+    import hashlib
+    import importlib.metadata
+    from pathlib import Path, PurePosixPath
+
+    dist = importlib.metadata.distribution(distribution)
+    root = Path(dist.locate_file("")).resolve()
+    rel = PurePosixPath(resource)
+    if rel.is_absolute() or ".." in rel.parts or len(rel.parts) < 2:
+        raise ValueError("the artifact resource is package-relative")
+    path = Path(dist.locate_file(str(rel)))
+    if path.is_symlink() or root not in path.resolve().parents or not path.is_file():
+        raise ValueError(f"{distribution} has no artifact {resource}")
+    artifact = json.loads(path.read_text(encoding="utf-8"))
+    canonical = json.dumps(artifact, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    try:
+        with open(PROVENANCE_FILE, encoding="utf-8") as f:
+            provenance = json.load(f)
+    except FileNotFoundError:
+        provenance = None
+    return {"distribution": distribution, "version": dist.version,
+            "artifact_sha256": hashlib.sha256(canonical.encode("utf-8")).hexdigest(), "provenance": provenance}
+
+
 def main(argv: list[str]) -> int:
     mode, path = argv[1], argv[2]
+    if mode == "manifest":
+        sys.stdout.write(json.dumps(manifest(argv[2], argv[3]), sort_keys=True) + "\n")
+        return 0
     if mode == "serve":
         serve(path)
     elif mode == "ping":
