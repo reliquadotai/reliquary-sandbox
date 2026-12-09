@@ -178,15 +178,30 @@ class Settings(BaseSettings):
     cathedral_egress: Literal["none", "internet", "allowlist"] = "none"
     cathedral_egress_allowlist: list[str] = Field(default_factory=list, max_length=256)
     cathedral_snapshot_ttl_s: int = Field(default=604_800, ge=3600, le=604_800)
+    # The main capacity knob: how many images keep a snapshot (fork in seconds); the others cold-start from their
+    # import. One snapshot forks as many rooms as Cathedral has places (192 at once measured 2026-12-09), so this
+    # bounds how many distinct hot images are fast, not how many boxes run.
     cathedral_max_snapshots: int = Field(default=90, ge=1, le=1000)
     cathedral_snapshot_min_uses: int = Field(default=2, ge=1, le=1000)
     cathedral_snapshot_parallel: int = Field(default=4, ge=1, le=32)
     cathedral_import_timeout_s: float = Field(default=1800, ge=60)
     cathedral_create_timeout_s: float = Field(default=180, ge=10, le=900)
+    # A fork the pool refuses (full) or still not running after this long is abandoned for a cold start from the
+    # image's import, as fast as a fork once the image is on the host (2026-12-09).
+    cathedral_fork_fallback_s: float = Field(default=60, ge=5, le=900)
+    # Sizes besides cathedral_template that also keep snapshots and ready forks: a box is given the smallest size
+    # holding its CPUs and memory, so a light env (e.g. sealed-1x2) forks instead of cold-starting.
+    cathedral_extra_templates: list[Literal["sealed-1x2", "sealed-2x4", "sealed-4x8", "sealed-8x16"]] = Field(
+        default_factory=list, max_length=3)
     cathedral_retry_window_s: float = Field(default=90, ge=0, le=600)
     """How long a Cathedral call safe to repeat (reads, keyed writes) is retried on 429/5xx."""
     # Booted forks kept ready per served image, and how long one may wait before it is renewed.
     cathedral_pool_per_image: int = Field(default=0, ge=0, le=64)
+    # After a miss (a box asked of an image with no ready fork), keep this many forks ready for that image for
+    # cathedral_pool_idle_s: the rest of a group (an RL group's 16 rollouts) takes them. Topped up in one batch
+    # create once at least cathedral_pool_batch_min are missing. 0 = off.
+    cathedral_pool_burst: int = Field(default=0, ge=0, le=256)
+    cathedral_pool_batch_min: int = Field(default=4, ge=2, le=1000)
     cathedral_pool_idle_s: float = Field(default=3600, ge=60, le=72_000)
     cathedral_maintenance_s: float = Field(default=10, ge=1, le=3600)
     # The verifiers bridge's scoring processes (docs/deployment.md, "The scoring users").
