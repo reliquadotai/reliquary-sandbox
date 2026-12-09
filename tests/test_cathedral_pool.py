@@ -238,6 +238,36 @@ def test_a_fork_still_booting_after_the_fallback_wait_is_abandoned_for_a_cold_st
     assert path == "fallback" and stalled and stalled[-1] in api.deleted and "image_id" in api.rooms[sid]["body"]
 
 
+@pytest.mark.parametrize("code", ["snapshot_not_ready", "snapshot_not_found"])
+def test_a_snapshot_its_host_dropped_is_forgotten_and_the_box_starts_cold(catalog, code):
+    """409 snapshot_not_ready: the sealed host no longer holds the snapshot. The box starts cold, the snapshot
+    leaves the catalog (the next upkeep rebuilds it) and the pool's batch refill asks nothing of it."""
+    api = BusyApi()
+    cat, settings, img = snapped(catalog, api)
+    gone = cat.usable(img, "sealed-2x4")["snapshot_id"]
+    api.refuse = code
+    pool = ForkPool(api, cat, settings, namespace="ns")
+    sid, path = pool.open(img, "sealed-2x4", labels={"rq-ns": "ns"}, lifetime_s=600)
+    assert path == "fallback" and "image_id" in api.rooms[sid]["body"]
+    assert cat.usable(img, "sealed-2x4") is None and ("delete_snapshot", gone) in api.calls
+    api.refuse = None
+    cat.maintain([img], "sealed-2x4")
+    settle(cat)
+    assert cat.usable(img, "sealed-2x4") is not None                      # rebuilt
+
+
+def test_a_batch_on_a_dropped_snapshot_forgets_it(catalog):
+    api = BusyApi()
+    cat, settings, img = snapped(catalog, api)
+
+    def gone(body):
+        raise CathedralError(409, "snapshot_not_ready", "the sealed host no longer holds this snapshot")
+    api.create_batch = gone
+    pool = ForkPool(api, cat, settings, namespace="ns")
+    assert pool.batch_fork(img, "sealed-2x4", 4, labels={"rq-ns": "ns"}, lifetime_s=600) == []
+    assert cat.usable(img, "sealed-2x4") is None
+
+
 def test_other_failures_are_not_hidden_by_the_fallback(catalog):
     api = BusyApi()
     cat, settings, img = snapped(catalog, api)
