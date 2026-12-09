@@ -58,6 +58,10 @@ def capacity_refusal(exc: BaseException) -> bool:
     return code in CAPACITY_CODES or "capacity" in code or "pool_unavailable" in code
 
 
+SNAPSHOT_GONE_CODES = frozenset({"snapshot_not_ready", "snapshot_not_found", "snapshot_expired"})
+"""The snapshot no longer forks (its sealed host dropped it, or it is gone): rebuild it, start cold meanwhile."""
+
+
 def _setting(settings: Any, name: str, default: Any) -> Any:
     value = getattr(settings, name, default)
     return default if value is None else value
@@ -145,6 +149,18 @@ class SnapshotCatalog:
             if entry and entry.get("state") == "ready" and float(entry.get("expires_at") or 0) > time.time() + 60:
                 return dict(entry)
         return None
+
+    def forget(self, image: str, template: str, snapshot_id: str) -> None:
+        """Cathedral says this snapshot no longer forks: drop it, so `maintain` builds a new one."""
+        with self._lock:
+            entry = self._entries.get(_key(image, template))
+            if entry is None or entry.get("snapshot_id") != snapshot_id:
+                return
+            del self._entries[_key(image, template)]
+            self._save()
+        _log.warning("cathedral: snapshot %s of %s (%s) no longer forks; rebuilt at the next upkeep",
+                     snapshot_id, image, template)
+        self._delete_quietly(snapshot_id)
 
     def images_ready(self, template: str) -> set[str]:
         """Images a box can start from: a usable snapshot (fast) or an import (cold start)."""
@@ -356,10 +372,15 @@ class ForkPool:
         if snap is None:
             raise CathedralError(None, "no_snapshot", f"{image} has no ready snapshot")
         lifetime = int(min(MAX_LIFETIME_S, max(600, lifetime_s)))
-        room = self.client.create({
-            "snapshot_id": snap["snapshot_id"], "required_hardware": "amd_sev_snp",
-            "network": "deny_all", "lifetime_seconds": lifetime,
-            "max_spend_usd": spend_cap(template, lifetime), "labels": labels})
+        try:
+            room = self.client.create({
+                "snapshot_id": snap["snapshot_id"], "required_hardware": "amd_sev_snp",
+                "network": "deny_all", "lifetime_seconds": lifetime,
+                "max_spend_usd": spend_cap(template, lifetime), "labels": labels})
+        except CathedralError as exc:
+            if exc.code in SNAPSHOT_GONE_CODES:
+                self.catalog.forget(image, template, snap["snapshot_id"])
+            raise
         sandbox_id = room["id"]
         try:
             self.client.wait_running(sandbox_id, timeout_s or self.settings.cathedral_create_timeout_s)
@@ -374,14 +395,15 @@ class ForkPool:
     def open(self, image: str, template: str, *, labels: dict[str, str], lifetime_s: float) -> tuple[str, str]:
         """A running room for a box: a fork of the image's snapshot when there is one, else a cold start. A fork
         refused for lack of a place, or not running within `cathedral_fork_fallback_s`, is abandoned for a cold
-        start (as fast once the image is on the host). Answers (sandbox_id, "fork" | "cold" | "fallback")."""
+        start (as fast once the image is on the host); so is one whose snapshot Cathedral no longer holds (dropped, to be
+        rebuilt). Answers (sandbox_id, "fork" | "cold" | "fallback")."""
         if self.catalog.usable(image, template) is None:
             return self.cold(image, template, labels=labels, lifetime_s=lifetime_s), "cold"
         wait = float(_setting(self.settings, "cathedral_fork_fallback_s", 60))
         try:
             return self.fork(image, template, labels=labels, lifetime_s=lifetime_s, timeout_s=wait), "fork"
         except CathedralError as exc:
-            if not (capacity_refusal(exc) or exc.code == "create_timeout"):
+            if not (capacity_refusal(exc) or exc.code == "create_timeout" or exc.code in SNAPSHOT_GONE_CODES):
                 raise
             with self._lock:
                 self.fallbacks += 1
@@ -403,6 +425,9 @@ class ForkPool:
         try:
             answer = self.client.create_batch(body)
         except CathedralError as exc:
+            if exc.code in SNAPSHOT_GONE_CODES:
+                self.catalog.forget(image, template, snap["snapshot_id"])
+                return []
             if exc.infra or capacity_refusal(exc):
                 raise
             _log.warning("cathedral: batch create refused (%s): single forks instead", exc.code)
