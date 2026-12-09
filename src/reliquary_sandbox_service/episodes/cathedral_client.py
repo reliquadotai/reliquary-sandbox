@@ -112,6 +112,12 @@ class CathedralClient:
     def create(self, body: dict[str, Any]) -> dict[str, Any]:
         return self.request("POST", "/v1/sandboxes", body, idempotent=True)
 
+    def create_batch(self, body: dict[str, Any]) -> dict[str, Any]:
+        """``body`` is a create body plus ``count`` (1 to 1000): every room is booked in the background and the
+        answer names them all (``sandbox_ids``, in batch order). A full pool stops the batch: the rooms not yet
+        sent fail unbilled with ``sealed_capacity_unavailable``."""
+        return self.request("POST", "/v1/sandboxes/batch", body, idempotent=True)
+
     def get(self, sandbox_id: str) -> dict[str, Any] | None:
         return self.request("GET", f"/v1/sandboxes/{sandbox_id}", ok_missing=True)
 

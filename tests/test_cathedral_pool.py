@@ -160,3 +160,136 @@ def test_cold_start_installs_the_helpers_and_reimports_a_lost_import(catalog):
     with pytest.raises(CathedralError, match="digest"):
         pool.cold(target, "sealed-2x4", labels={"rq-ns": "ns"}, lifetime_s=600)
     assert sum(1 for r in api.rooms.values() if r["state"] == "deleted") == 1
+
+
+# -- a full pool or a slow fork falls back to a cold start; a group's forks come in one batch ----------------------
+
+class BusyApi(FakeApi):
+    """Forks refused for lack of a place (`refuse`), or never running (`stall`); batch creates answered with
+    `batch_running` of `count` rooms running, the rest failed."""
+
+    def __init__(self):
+        super().__init__()
+        self.refuse = None
+        self.stall = False
+        self.batch_running = None
+        self.batches: list[dict] = []
+        self.deleted: list[str] = []
+
+    def create(self, body):
+        if "snapshot_id" in body and self.refuse:
+            raise CathedralError(503, self.refuse, "the sealed pool is full")
+        answer = super().create(body)
+        if "snapshot_id" in body and self.stall:
+            self.rooms[answer["id"]]["state"] = "creating"
+        return answer
+
+    def wait_running(self, sid, timeout_s, poll_s=1.0):
+        if self.rooms[sid]["state"] != "running":
+            raise CathedralError(None, "create_timeout", "the room is still creating")
+        return self.rooms[sid]
+
+    def create_batch(self, body):
+        self.batches.append(body)
+        ids = []
+        for n in range(body["count"]):
+            sid = f"room-{len(self.rooms)}"
+            running = self.batch_running is None or n < self.batch_running
+            self.rooms[sid] = {"id": sid, "state": "running" if running else "failed", "body": body}
+            ids.append(sid)
+        return {"batch_id": "b" * 10, "count": body["count"], "state": "booking", "sandbox_ids": ids}
+
+    def get(self, sid):
+        return self.rooms.get(sid)
+
+    def delete(self, sid):
+        self.deleted.append(sid)
+        super().delete(sid)
+
+
+def snapped(catalog_fixture, api):
+    _, cat, settings = catalog_fixture
+    cat.client = api
+    img = image(0)
+    cat.maintain([img], "sealed-2x4")
+    settle(cat)
+    assert cat.usable(img, "sealed-2x4")
+    return cat, settings, img
+
+
+@pytest.mark.parametrize("code", ["sealed_pool_unavailable", "sealed_capacity_unavailable"])
+def test_a_full_pool_falls_back_to_a_cold_start(catalog, code):
+    api = BusyApi()
+    cat, settings, img = snapped(catalog, api)
+    api.refuse = code
+    pool = ForkPool(api, cat, settings, namespace="ns")
+    sid, path = pool.open(img, "sealed-2x4", labels={"rq-ns": "ns"}, lifetime_s=600)
+    assert path == "fallback" and api.rooms[sid]["body"].get("image_id") and pool.fallbacks == 1
+
+
+def test_a_fork_still_booting_after_the_fallback_wait_is_abandoned_for_a_cold_start(catalog):
+    api = BusyApi()
+    cat, settings, img = snapped(catalog, api)
+    api.stall = True
+    settings.cathedral_fork_fallback_s = 5
+    pool = ForkPool(api, cat, settings, namespace="ns")
+    sid, path = pool.open(img, "sealed-2x4", labels={"rq-ns": "ns"}, lifetime_s=600)
+    stalled = [r for r, room in api.rooms.items() if "snapshot_id" in room["body"]]
+    assert path == "fallback" and stalled and stalled[-1] in api.deleted and "image_id" in api.rooms[sid]["body"]
+
+
+def test_other_failures_are_not_hidden_by_the_fallback(catalog):
+    api = BusyApi()
+    cat, settings, img = snapped(catalog, api)
+    api.refuse = "invalid_snapshot"
+    pool = ForkPool(api, cat, settings, namespace="ns")
+    with pytest.raises(CathedralError, match="invalid_snapshot"):
+        pool.open(img, "sealed-2x4", labels={"rq-ns": "ns"}, lifetime_s=600)
+    sid, path = pool.open(image(7), "sealed-2x4", labels={"rq-ns": "ns"}, lifetime_s=600)
+    assert path == "cold"                                   # no snapshot: a cold start, as before
+
+
+def test_a_group_of_forks_comes_in_one_batch_and_the_failed_ones_are_deleted(catalog):
+    api = BusyApi()
+    cat, settings, img = snapped(catalog, api)
+    api.batch_running = 14
+    pool = ForkPool(api, cat, settings, namespace="ns")
+    rooms = pool.batch_fork(img, "sealed-2x4", 16, labels={"rq-ns": "ns"}, lifetime_s=600, timeout_s=5)
+    assert len(api.batches) == 1 and api.batches[0]["count"] == 16 and api.batches[0]["snapshot_id"]
+    batch = [s for s, room in api.rooms.items() if room["body"] is api.batches[0]]
+    assert len(rooms) == 14 and sorted(set(batch) - set(rooms)) == sorted(s for s in api.deleted if s in batch)
+    assert len([s for s in api.deleted if s in batch]) == 2
+
+
+def test_a_miss_keeps_a_burst_of_forks_ready_topped_up_in_one_batch(catalog):
+    from concurrent.futures import ThreadPoolExecutor
+
+    api = BusyApi()
+    cat, settings, img = snapped(catalog, api)
+    settings.cathedral_pool_burst, settings.cathedral_pool_batch_min = 16, 4
+    pool = ForkPool(api, cat, settings, namespace="ns")
+    with ThreadPoolExecutor(2) as ex:
+        pool.refill([img], "sealed-2x4", executor=ex)       # no miss yet: nothing is kept ready
+    assert pool.size() == 0 and not api.batches
+    assert pool.take(img, "sealed-2x4") is None             # the group's first box misses
+    with ThreadPoolExecutor(2) as ex:
+        pool.refill([img], "sealed-2x4", executor=ex)
+    assert len(api.batches) == 1 and api.batches[0]["count"] == 16 and pool.size() == 16
+    taken = [pool.take(img, "sealed-2x4") for _ in range(15)]
+    assert all(taken) and pool.size() == 1
+    with ThreadPoolExecutor(2) as ex:
+        pool.refill([img], "sealed-2x4", executor=ex)       # 15 missing: one more batch
+    assert [b["count"] for b in api.batches] == [16, 15] and pool.size() == 16
+
+
+def test_a_refused_batch_call_falls_back_to_single_forks(catalog):
+    api = BusyApi()
+    cat, settings, img = snapped(catalog, api)
+
+    def refuse(body):
+        raise CathedralError(404, "not_found", "no batch here")
+
+    api.create_batch = refuse
+    pool = ForkPool(api, cat, settings, namespace="ns")
+    rooms = pool.batch_fork(img, "sealed-2x4", 5, labels={"rq-ns": "ns"}, lifetime_s=600, timeout_s=5)
+    assert len(rooms) == 5 and all("snapshot_id" in api.rooms[r]["body"] for r in rooms)

@@ -202,6 +202,9 @@ class CathedralBoxRuntime(TaskBoxRuntime):
         state_dir = Path(settings.state_dir)
         state_dir.mkdir(parents=True, exist_ok=True)
         self.template = settings.cathedral_template
+        # Sizes that keep snapshots and ready forks: the default one first, then any lighter or larger extra.
+        self.templates = list(dict.fromkeys([self.template, *(getattr(settings, "cathedral_extra_templates",
+                                                                       None) or [])]))
         self.catalog = catalog or SnapshotCatalog(
             client, settings, namespace=namespace, state_path=state_dir / "cathedral-snapshots.json",
             helpers={"busybox": Path(settings.episode_helper_busybox),
@@ -305,8 +308,11 @@ class CathedralBoxRuntime(TaskBoxRuntime):
             while not self._stop.is_set():
                 images = approved_episode_images(self.settings)
                 try:
-                    self.catalog.maintain(images, self.template)
-                    self.pool.refill(self.images_present(), self.template, executor=self._workers)
+                    for template in self.templates:
+                        self.catalog.maintain(images, template)
+                        ready = self.catalog.images_ready(template)
+                        self.pool.refill([image for image in images if image in ready], template,
+                                         executor=self._workers)
                 except Exception:
                     _log.warning("cathedral maintenance failed", exc_info=True)
                 self._stop.wait(float(self.settings.cathedral_maintenance_s))
@@ -349,16 +355,15 @@ class CathedralBoxRuntime(TaskBoxRuntime):
         network, allow = self._network(spec)
         template = template_for(spec.nano_cpus, spec.memory_bytes)
         labels = {self.NS: self.namespace, self.BOX: box_id, self.EPISODE: episode_id[:63]}
-        sandbox_id = self.pool.take(spec.image, template) if template == self.template else None
+        sandbox_id = self.pool.take(spec.image, template) if template in self.templates else None
         try:
             if sandbox_id is not None:
                 self.api.set_labels(sandbox_id, labels)
-            elif self.catalog.usable(spec.image, template) is None:
-                sandbox_id = self.pool.cold(spec.image, template, labels=labels,
-                                            lifetime_s=spec.lifetime_s + 900)
+                path = "pool"
             else:
-                sandbox_id = self.pool.fork(spec.image, template, labels=labels,
-                                            lifetime_s=spec.lifetime_s + 900)
+                sandbox_id, path = self.pool.open(spec.image, template, labels=labels,
+                                                  lifetime_s=spec.lifetime_s + 900)
+            _log.info("box %s: %s room %s (%s)", box_id, path, sandbox_id, template)
             if network != "deny_all":
                 self.api.set_network(sandbox_id, network, allow)
             self.catalog.touch(spec.image, template)

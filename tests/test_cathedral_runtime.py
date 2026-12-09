@@ -166,6 +166,9 @@ class FakePool:
     def fork(self, image, template, *, labels, lifetime_s, timeout_s=None):
         return self.api.create({"snapshot_id": "snap-1", "labels": labels})["id"]
 
+    def open(self, image, template, *, labels, lifetime_s):
+        return self.fork(image, template, labels=labels, lifetime_s=lifetime_s), "fork"
+
     def size(self):
         return len(self.ready)
 
