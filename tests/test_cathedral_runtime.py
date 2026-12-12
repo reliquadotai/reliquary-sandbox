@@ -91,6 +91,12 @@ class FakeCathedral:
     def set_network(self, sid, network, allow=None):
         self.calls.append(("network", sid, network, allow))
 
+    def renew(self, sid, extend_by_s):
+        self.calls.append(("renew", sid, extend_by_s))
+        if getattr(self, "refuse_renew", None):
+            raise CathedralError(409, self.refuse_renew, "cannot renew")
+        return self.rooms[sid]
+
     def wait_running(self, sid, timeout_s, poll_s=1.0):
         return self.rooms[sid]
 
@@ -162,6 +168,9 @@ class FakePool:
 
     def take(self, image, template):
         return self.ready.pop() if self.ready else None
+
+    def paused(self):
+        return getattr(self, "broke", False)
 
     def fork(self, image, template, *, labels, lifetime_s, timeout_s=None):
         return self.api.create({"snapshot_id": "snap-1", "labels": labels})["id"]
@@ -333,8 +342,18 @@ def test_create_takes_a_pooled_fork_and_relabels_it(setup):
     pool.ready.append(pooled)
     assert runtime.create("box9", "ep-9", spec) == pooled
     assert ("labels", pooled, {"rq-ns": "ns1", "rq-box": "box9", "rq-ep": "ep-9"}) in api.calls
+    assert ("renew", pooled, int(spec.lifetime_s + 900)) in api.calls   # its short pool lifetime is pushed back
     assert runtime.managed() == {"box9": "ep-9"}
     assert runtime.box_user("box9") is not None
+
+
+def test_a_pooled_fork_that_cannot_be_renewed_is_dropped_for_a_fresh_room(setup):
+    api, runtime, pool, spec = setup
+    pooled = api.create({"labels": {"rq-ns": "ns1", "rq-pool": "1"}})["id"]
+    pool.ready.append(pooled)
+    api.refuse_renew = "sandbox_lifetime_ending"
+    got = runtime.create("box9", "ep-9", spec)
+    assert got != pooled and api.rooms[pooled]["state"] == "deleted"
 
 
 def test_create_refuses_services_and_offline_only_gateways(setup):
@@ -579,3 +598,10 @@ def test_a_wait_exec_cut_by_cathedral_waits_again_instead_of_losing_the_output(s
     api.exec = exec_
     result = runtime.exec(box, ["sh", "-c", "sleep 2; echo done"], timeout_s=20, output_limit=100)
     assert cut and result.stdout == b"done\n" and result.exit_code == 0
+
+
+def test_the_runtime_says_why_no_box_can_open_while_credit_is_refused(setup):
+    _, runtime, pool, _ = setup
+    assert runtime.unavailable() is None
+    pool.broke = True
+    assert runtime.unavailable() == "cathedral_no_credit"

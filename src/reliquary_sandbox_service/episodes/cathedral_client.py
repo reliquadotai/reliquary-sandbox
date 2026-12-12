@@ -125,17 +125,22 @@ class CathedralClient:
         self.request("DELETE", f"/v1/sandboxes/{sandbox_id}", idempotent=True, ok_missing=True)
 
     def list(self, label: str) -> list[dict[str, Any]]:
-        """Every listed room carrying `label` (`key=value`)."""
+        """Every listed room carrying `label` (`key=value`). The API pages by `offset` (100 a page at most)."""
         rooms: list[dict[str, Any]] = []
-        params: dict[str, Any] = {"label": label}
-        for _ in range(100):
-            page = self.request("GET", "/v1/sandboxes", params=params)
-            rooms.extend(page.get("sandboxes") or [])
-            cursor = page.get("next_cursor")
-            if not page.get("has_more") or not cursor:
+        for _ in range(1000):
+            page = self.request("GET", "/v1/sandboxes",
+                                params={"label": label, "limit": 100, "offset": len(rooms)})
+            found = page.get("sandboxes") or []
+            rooms.extend(found)
+            if not page.get("has_more") or not found:
                 return rooms
-            params["cursor"] = cursor
         return rooms
+
+    def renew(self, sandbox_id: str, extend_by_s: int) -> dict[str, Any]:
+        """Push the room's deadline back by `extend_by_s` (60 to 86400 s); holds that much more credit."""
+        extend = int(min(86_400, max(60, extend_by_s)))
+        return self.request("POST", f"/v1/sandboxes/{sandbox_id}/lifetime",
+                            {"extend_by_seconds": extend}, idempotent=True)
 
     def set_labels(self, sandbox_id: str, labels: dict[str, str]) -> dict[str, Any]:
         return self.request("PATCH", f"/v1/sandboxes/{sandbox_id}", {"labels": labels},

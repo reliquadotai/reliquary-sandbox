@@ -197,12 +197,17 @@ class Settings(BaseSettings):
     """How long a Cathedral call safe to repeat (reads, keyed writes) is retried on 429/5xx."""
     # Booted forks kept ready per served image, and how long one may wait before it is renewed.
     cathedral_pool_per_image: int = Field(default=0, ge=0, le=64)
-    # After a miss (a box asked of an image with no ready fork), keep this many forks ready for that image for
-    # cathedral_pool_idle_s: the rest of a group (an RL group's 16 rollouts) takes them. Topped up in one batch
-    # create once at least cathedral_pool_batch_min are missing. 0 = off.
+    # After a miss (a box asked of an image with no ready fork), ask once for the rest of its group: this many
+    # minus the boxes that already missed, at most once per image per cathedral_pool_idle_s (an RL group's 16
+    # rollouts). Leave 0 on gateways serving evals and orders (one or two boxes per task): every burst fork
+    # there is a room nobody takes. Asked in one batch create once at least cathedral_pool_batch_min.
     cathedral_pool_burst: int = Field(default=0, ge=0, le=256)
     cathedral_pool_batch_min: int = Field(default=4, ge=2, le=1000)
     cathedral_pool_idle_s: float = Field(default=3600, ge=60, le=72_000)
+    # Ready or booting pool forks, all images together. Each one holds credit (rate x its short lifetime).
+    cathedral_pool_max_rooms: int = Field(default=32, ge=0, le=1000)
+    # After a 402 (the account cannot cover a hold), the pool asks for no fork for this long.
+    cathedral_credit_backoff_s: float = Field(default=300, ge=10, le=86_400)
     cathedral_maintenance_s: float = Field(default=10, ge=1, le=3600)
     # The verifiers bridge's scoring processes (docs/deployment.md, "The scoring users").
     # Slot i runs as uid:gid scoring_uid_base + i; scoring_slots must be at least the

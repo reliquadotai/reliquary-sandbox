@@ -126,3 +126,15 @@ def test_capacity_report_lists_images_still_pulling(tmp_path):
     (tmp_path / "all").mkdir()
     h2 = build(tmp_path / "all")
     assert "images_pending" not in capacity_report(h2.manager)["document"]
+
+
+def test_capacity_offers_no_slot_while_the_box_backend_cannot_open(tmp_path):
+    from reliquary_sandbox_service.episodes.capacity import capacity_report
+    h = build(tmp_path)
+    document = capacity_report(h.manager)["document"]
+    assert document["free"] == document["capacity"] and "unavailable" not in document
+    h.manager.boxes.unavailable = lambda: "cathedral_no_credit"
+    document = capacity_report(h.manager)["document"]
+    assert document["capacity"] == document["free"] == 0 and document["unavailable"] == "cathedral_no_credit"
+    # still a well-formed heartbeat: the validator checks free == max(0, capacity - active)
+    assert document["free"] == max(0, document["capacity"] - document["active"])
