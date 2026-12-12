@@ -327,6 +327,10 @@ class CathedralBoxRuntime(TaskBoxRuntime):
         if closing is not None:
             closing()
 
+    def unavailable(self) -> str | None:
+        """Why no box can open now: Cathedral refused a hold for credit (until the pool's backoff ends)."""
+        return "cathedral_no_credit" if self.pool.paused() else None
+
     def disk_free_bytes(self) -> int:
         return 1 << 50  # each room has its own disk
 
@@ -356,9 +360,18 @@ class CathedralBoxRuntime(TaskBoxRuntime):
         template = template_for(spec.nano_cpus, spec.memory_bytes)
         labels = {self.NS: self.namespace, self.BOX: box_id, self.EPISODE: episode_id[:63]}
         sandbox_id = self.pool.take(spec.image, template) if template in self.templates else None
+        if sandbox_id is not None:
+            # A ready fork lives only a little past the pool's idle limit (a small hold): push its deadline
+            # back to the episode's before handing it out; a fork that cannot be renewed is dropped.
+            try:
+                self.api.set_labels(sandbox_id, labels)
+                self.api.renew(sandbox_id, int(spec.lifetime_s + 900))
+            except CathedralError as exc:
+                _log.warning("box %s: pool room %s not renewed (%s); opening another", box_id, sandbox_id, exc.code)
+                self._delete_room(sandbox_id)
+                sandbox_id = None
         try:
             if sandbox_id is not None:
-                self.api.set_labels(sandbox_id, labels)
                 path = "pool"
             else:
                 sandbox_id, path = self.pool.open(spec.image, template, labels=labels,

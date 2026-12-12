@@ -58,6 +58,20 @@ def capacity_refusal(exc: BaseException) -> bool:
     return code in CAPACITY_CODES or "capacity" in code or "pool_unavailable" in code
 
 
+CREDIT_CODES = frozenset({"insufficient_credits", "insufficient_balance", "key_budget_exceeded",
+                          "allowance_exhausted"})
+"""402s: the account cannot cover the create's hold. Retrying does nothing until credit is added."""
+
+
+def credit_refusal(exc: BaseException) -> bool:
+    return str(getattr(exc, "code", "") or "") in CREDIT_CODES
+
+
+POOL_SPARE_S = 600
+"""A ready fork lives this much past `cathedral_pool_idle_s` (when the pool deletes it): Cathedral holds rate x
+lifetime from the balance at create, so a short lifetime keeps the hold small. A taken fork is renewed."""
+
+
 SNAPSHOT_GONE_CODES = frozenset({"snapshot_not_ready", "snapshot_not_found", "snapshot_expired"})
 """The snapshot no longer forks (its sealed host dropped it, or it is gone): rebuild it, start cold meanwhile."""
 
@@ -359,27 +373,48 @@ class ForkPool:
         self.namespace = namespace
         self._ready: dict[str, deque[tuple[str, float]]] = {}
         self._inflight: dict[str, int] = {}
-        self._missed: dict[str, float] = {}
+        self._misses: dict[str, int] = {}     # misses since the last refill, per key
+        self._burst_at: dict[str, float] = {}  # when the key's last burst was asked
+        self._batch_ok = True
+        self.paused_until = 0.0
         self._lock = threading.Lock()
         self.hits = 0
         self.misses = 0
         self.fallbacks = 0
 
+    def _pause(self, exc: BaseException) -> None:
+        """No credit for a hold: no pool fork is asked for `cathedral_credit_backoff_s` (402s are never retried)."""
+        backoff = float(_setting(self.settings, "cathedral_credit_backoff_s", 300))
+        with self._lock:
+            first = time.monotonic() >= self.paused_until
+            self.paused_until = time.monotonic() + backoff
+            self._misses.clear()
+        if first:
+            _log.warning("cathedral: %s; the pool asks for no fork for %.0f s",
+                         getattr(exc, "code", exc), backoff)
+
+    def paused(self) -> bool:
+        return time.monotonic() < self.paused_until
+
     def fork(self, image: str, template: str, *, labels: dict[str, str], lifetime_s: float,
-             timeout_s: float | None = None) -> str:
-        """A running fork of the image's snapshot (raises CathedralError)."""
+             timeout_s: float | None = None, spend_s: float | None = None) -> str:
+        """A running fork of the image's snapshot (raises CathedralError). `spend_s`: the lifetime its spend cap
+        covers, renewals included (the lifetime by default)."""
         snap = self.catalog.usable(image, template)
         if snap is None:
             raise CathedralError(None, "no_snapshot", f"{image} has no ready snapshot")
         lifetime = int(min(MAX_LIFETIME_S, max(600, lifetime_s)))
+        cap = int(min(MAX_LIFETIME_S, max(lifetime, spend_s or 0)))
         try:
             room = self.client.create({
                 "snapshot_id": snap["snapshot_id"], "required_hardware": "amd_sev_snp",
                 "network": "deny_all", "lifetime_seconds": lifetime,
-                "max_spend_usd": spend_cap(template, lifetime), "labels": labels})
+                "max_spend_usd": spend_cap(template, cap), "labels": labels})
         except CathedralError as exc:
             if exc.code in SNAPSHOT_GONE_CODES:
                 self.catalog.forget(image, template, snap["snapshot_id"])
+            if credit_refusal(exc):
+                self._pause(exc)
             raise
         sandbox_id = room["id"]
         try:
@@ -411,16 +446,20 @@ class ForkPool:
         return self.cold(image, template, labels=labels, lifetime_s=lifetime_s), "fallback"
 
     def batch_fork(self, image: str, template: str, count: int, *, labels: dict[str, str], lifetime_s: float,
-                   timeout_s: float | None = None) -> list[str]:
+                   timeout_s: float | None = None, spend_s: float | None = None) -> list[str]:
         """`count` running forks of the image's snapshot in one batch create (Cathedral books them in the
         background, ~5-6 a second a host). Rooms not running in time, or failed, are deleted; the ones that run are
         answered (possibly fewer than asked). Falls back to parallel single forks where the batch call is refused."""
         snap = self.catalog.usable(image, template)
         if snap is None or count <= 0:
             return []
+        if not self._batch_ok:
+            return self._parallel_forks(image, template, count, labels=labels, lifetime_s=lifetime_s,
+                                        timeout_s=timeout_s, spend_s=spend_s)
         lifetime = int(min(MAX_LIFETIME_S, max(600, lifetime_s)))
+        cap = int(min(MAX_LIFETIME_S, max(lifetime, spend_s or 0)))
         body = {"snapshot_id": snap["snapshot_id"], "required_hardware": "amd_sev_snp", "network": "deny_all",
-                "lifetime_seconds": lifetime, "max_spend_usd": spend_cap(template, lifetime), "labels": labels,
+                "lifetime_seconds": lifetime, "max_spend_usd": spend_cap(template, cap), "labels": labels,
                 "count": int(count)}
         try:
             answer = self.client.create_batch(body)
@@ -428,11 +467,17 @@ class ForkPool:
             if exc.code in SNAPSHOT_GONE_CODES:
                 self.catalog.forget(image, template, snap["snapshot_id"])
                 return []
+            if credit_refusal(exc):
+                self._pause(exc)
+                raise
             if exc.infra or capacity_refusal(exc):
                 raise
-            _log.warning("cathedral: batch create refused (%s): single forks instead", exc.code)
+            # Refused for what the call is (sealed pools refuse batch forks: unsupported_on_sealed_pool):
+            # remembered, so later groups go straight to single forks.
+            self._batch_ok = False
+            _log.warning("cathedral: batch create refused (%s): single forks from now on", exc.code)
             return self._parallel_forks(image, template, count, labels=labels, lifetime_s=lifetime_s,
-                                        timeout_s=timeout_s)
+                                        timeout_s=timeout_s, spend_s=spend_s)
         ids = list(answer.get("sandbox_ids") or [])
         deadline = time.monotonic() + float(timeout_s or self.settings.cathedral_create_timeout_s)
         running: list[str] = []
@@ -460,16 +505,29 @@ class ForkPool:
         return running
 
     def _parallel_forks(self, image: str, template: str, count: int, *, labels: dict[str, str],
-                        lifetime_s: float, timeout_s: float | None) -> list[str]:
+                        lifetime_s: float, timeout_s: float | None, spend_s: float | None = None) -> list[str]:
+        """Single forks a few at a time; the ones not yet sent are dropped once Cathedral refuses for credit."""
+        def one() -> str | None:
+            if self.paused():
+                return None
+            return self.fork(image, template, labels=labels, lifetime_s=lifetime_s, timeout_s=timeout_s,
+                             spend_s=spend_s)
+
         out: list[str] = []
-        with ThreadPoolExecutor(max(1, min(16, count))) as workers:
-            futures = [workers.submit(self.fork, image, template, labels=labels, lifetime_s=lifetime_s,
-                                      timeout_s=timeout_s) for _ in range(count)]
+        with ThreadPoolExecutor(max(1, min(4, count))) as workers:
+            futures = [workers.submit(one) for _ in range(count)]
             for future in futures:
                 try:
-                    out.append(future.result())
+                    sandbox_id = future.result()
+                except CathedralError as exc:
+                    if not credit_refusal(exc):
+                        _log.warning("cathedral: fork of %s failed: %s", image, exc.code)
+                    continue
                 except Exception:
                     _log.warning("cathedral: fork of %s failed", image, exc_info=True)
+                    continue
+                if sandbox_id is not None:
+                    out.append(sandbox_id)
         return out
 
     def cold(self, image: str, template: str, *, labels: dict[str, str], lifetime_s: float,
@@ -487,7 +545,9 @@ class ForkPool:
                     "labels": labels})
                 break
             except CathedralError as exc:
-                if attempt or exc.infra:
+                if credit_refusal(exc):
+                    self._pause(exc)
+                if attempt or exc.infra or credit_refusal(exc):
                     raise
                 self.catalog.forget_import(image)  # the import is gone: import it again
         sandbox_id = room["id"]
@@ -510,7 +570,7 @@ class ForkPool:
                 self.hits += 1
                 return queue.popleft()[0]
             self.misses += 1
-            self._missed[key] = time.monotonic()
+            self._misses[key] = self._misses.get(key, 0) + 1
         return None
 
     def size(self) -> int:
@@ -518,8 +578,11 @@ class ForkPool:
             return sum(len(queue) for queue in self._ready.values())
 
     def refill(self, images: list[str], template: str, *, executor: ThreadPoolExecutor) -> None:
-        """Top every ready image up to `cathedral_pool_per_image` booted forks; delete forks
-        idle past `cathedral_pool_idle_s` (they are rebuilt fresh)."""
+        """Keep `cathedral_pool_per_image` booted forks per ready image, and after a miss ask once for the rest of
+        its group: `cathedral_pool_burst` minus the boxes that already missed (they opened their own rooms), at
+        most one burst per image per `cathedral_pool_idle_s`. Never more than `cathedral_pool_max_rooms` ready or
+        booting in all, nothing while Cathedral refuses for credit, and forks idle past `cathedral_pool_idle_s`
+        are deleted."""
         target = int(self.settings.cathedral_pool_per_image)
         idle = float(self.settings.cathedral_pool_idle_s)
         now = time.monotonic()
@@ -532,21 +595,28 @@ class ForkPool:
             executor.submit(self._delete, sandbox_id)
         burst = int(_setting(self.settings, "cathedral_pool_burst", 0))
         batch_min = int(_setting(self.settings, "cathedral_pool_batch_min", 4))
-        if target <= 0 and burst <= 0:
+        room_cap = int(_setting(self.settings, "cathedral_pool_max_rooms", 32))
+        if (target <= 0 and burst <= 0) or self.paused():
+            with self._lock:
+                self._misses.clear()
             return
+        with self._lock:
+            held = sum(len(queue) for queue in self._ready.values()) + sum(self._inflight.values())
         for image in images:
             if self.catalog.usable(image, template) is None:
                 continue
             key = _key(image, template)
             with self._lock:
-                missed = self._missed.get(key)
-                if missed is not None and now - missed > idle:
-                    del self._missed[key]
-                    missed = None
-                want = max(target, burst if missed is not None else 0)
-                need = want - len(self._ready.get(key, ())) - self._inflight.get(key, 0)
+                missed = self._misses.pop(key, 0)
+                owed = 0
+                if burst > 0 and missed and now - self._burst_at.get(key, -1e18) > idle:
+                    owed = max(0, burst - missed)
+                    self._burst_at[key] = now
+                have = len(self._ready.get(key, ())) + self._inflight.get(key, 0)
+                need = min(max(0, target - have) + owed, max(0, room_cap - held))
                 if need > 0:
                     self._inflight[key] = self._inflight.get(key, 0) + need
+                    held += need
             if need >= batch_min:
                 executor.submit(self._add_batch, image, template, key, need)
             else:
@@ -555,8 +625,14 @@ class ForkPool:
 
     def _add(self, image: str, template: str, key: str) -> None:
         try:
-            sandbox_id = self.fork(image, template, lifetime_s=MAX_LIFETIME_S,
+            if self.paused():
+                return
+            sandbox_id = self.fork(image, template, lifetime_s=self._pool_lifetime(), spend_s=MAX_LIFETIME_S,
                                    labels={"rq-ns": self.namespace, "rq-pool": "1"})
+        except CathedralError as exc:
+            if not credit_refusal(exc):
+                _log.warning("cathedral: pool fork of %s failed: %s", image, exc.code)
+            return
         except Exception:
             _log.warning("cathedral: pool fork of %s failed", image, exc_info=True)
             return
@@ -568,8 +644,9 @@ class ForkPool:
 
     def _add_batch(self, image: str, template: str, key: str, count: int) -> None:
         try:
-            rooms = self.batch_fork(image, template, count, lifetime_s=MAX_LIFETIME_S,
-                                    labels={"rq-ns": self.namespace, "rq-pool": "1"})
+            rooms = [] if self.paused() else self.batch_fork(
+                image, template, count, lifetime_s=self._pool_lifetime(), spend_s=MAX_LIFETIME_S,
+                labels={"rq-ns": self.namespace, "rq-pool": "1"})
         except Exception:
             _log.warning("cathedral: pool batch of %d forks of %s failed", count, image, exc_info=True)
             rooms = []
@@ -579,6 +656,9 @@ class ForkPool:
         now = time.monotonic()
         with self._lock:
             self._ready.setdefault(key, deque()).extend((sandbox_id, now) for sandbox_id in rooms)
+
+    def _pool_lifetime(self) -> int:
+        return int(float(self.settings.cathedral_pool_idle_s) + POOL_SPARE_S)
 
     def _delete(self, sandbox_id: str) -> None:
         try:

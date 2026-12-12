@@ -291,7 +291,7 @@ def test_a_group_of_forks_comes_in_one_batch_and_the_failed_ones_are_deleted(cat
     assert len([s for s in api.deleted if s in batch]) == 2
 
 
-def test_a_miss_keeps_a_burst_of_forks_ready_topped_up_in_one_batch(catalog):
+def test_a_miss_asks_once_for_the_rest_of_its_group_in_one_batch(catalog):
     from concurrent.futures import ThreadPoolExecutor
 
     api = BusyApi()
@@ -304,12 +304,86 @@ def test_a_miss_keeps_a_burst_of_forks_ready_topped_up_in_one_batch(catalog):
     assert pool.take(img, "sealed-2x4") is None             # the group's first box misses
     with ThreadPoolExecutor(2) as ex:
         pool.refill([img], "sealed-2x4", executor=ex)
-    assert len(api.batches) == 1 and api.batches[0]["count"] == 16 and pool.size() == 16
+    assert len(api.batches) == 1 and api.batches[0]["count"] == 15 and pool.size() == 15
     taken = [pool.take(img, "sealed-2x4") for _ in range(15)]
-    assert all(taken) and pool.size() == 1
+    assert all(taken) and pool.size() == 0
     with ThreadPoolExecutor(2) as ex:
-        pool.refill([img], "sealed-2x4", executor=ex)       # 15 missing: one more batch
-    assert [b["count"] for b in api.batches] == [16, 15] and pool.size() == 16
+        pool.refill([img], "sealed-2x4", executor=ex)       # taken forks are not replaced
+    assert [b["count"] for b in api.batches] == [15] and pool.size() == 0
+    assert pool.take(img, "sealed-2x4") is None             # a straggler within the idle window: no new burst
+    with ThreadPoolExecutor(2) as ex:
+        pool.refill([img], "sealed-2x4", executor=ex)
+    assert [b["count"] for b in api.batches] == [15]
+
+
+def test_a_burst_counts_the_boxes_that_already_missed_and_the_pool_cap(catalog):
+    from concurrent.futures import ThreadPoolExecutor
+
+    api = BusyApi()
+    cat, settings, img = snapped(catalog, api)
+    settings.cathedral_pool_burst, settings.cathedral_pool_batch_min = 16, 4
+    settings.cathedral_pool_max_rooms = 8
+    pool = ForkPool(api, cat, settings, namespace="ns")
+    for _ in range(4):                                      # 4 of the group arrived together, all opened rooms
+        assert pool.take(img, "sealed-2x4") is None
+    with ThreadPoolExecutor(2) as ex:
+        pool.refill([img], "sealed-2x4", executor=ex)
+    assert [b["count"] for b in api.batches] == [8]         # 12 owed, capped at 8 rooms in all
+
+
+def test_pool_forks_hold_a_short_lifetime_but_may_be_renewed(catalog):
+    from concurrent.futures import ThreadPoolExecutor
+
+    api = BusyApi()
+    cat, settings, img = snapped(catalog, api)
+    settings.cathedral_pool_per_image = 1
+    pool = ForkPool(api, cat, settings, namespace="ns")
+    with ThreadPoolExecutor(2) as ex:
+        pool.refill([img], "sealed-2x4", executor=ex)
+    (sid,) = [s for s, room in api.rooms.items() if room["body"].get("labels", {}).get("rq-pool")]
+    body = api.rooms[sid]["body"]
+    assert body["lifetime_seconds"] == settings.cathedral_pool_idle_s + 600
+    assert float(body["max_spend_usd"]) >= 0.01 * 24                # the cap covers a renewal to 24 h
+
+
+def test_a_credit_refusal_pauses_the_pool_and_is_never_retried(catalog):
+    from concurrent.futures import ThreadPoolExecutor
+
+    api = BusyApi()
+    cat, settings, img = snapped(catalog, api)
+    settings.cathedral_pool_burst, settings.cathedral_pool_batch_min = 16, 4
+    settings.cathedral_credit_backoff_s = 300
+    calls = []
+
+    def broke(body):
+        calls.append(body)
+        raise CathedralError(402, "insufficient_credits", "Your balance does not cover this request.")
+    api.create_batch = broke
+    api.create = broke
+    pool = ForkPool(api, cat, settings, namespace="ns")
+    assert pool.take(img, "sealed-2x4") is None
+    with ThreadPoolExecutor(2) as ex:
+        pool.refill([img], "sealed-2x4", executor=ex)
+    assert len(calls) == 1 and pool.paused() and pool.size() == 0   # no single-fork storm after the batch 402
+    assert pool.take(img, "sealed-2x4") is None
+    with ThreadPoolExecutor(2) as ex:
+        pool.refill([img], "sealed-2x4", executor=ex)
+    assert len(calls) == 1                                          # paused: nothing asked
+
+
+def test_a_batch_refused_on_sealed_is_not_asked_again(catalog):
+    api = BusyApi()
+    cat, settings, img = snapped(catalog, api)
+    refused = []
+
+    def unsupported(body):
+        refused.append(body)
+        raise CathedralError(422, "unsupported_on_sealed_pool", "Sealed sandboxes do not support snapshot_id.")
+    api.create_batch = unsupported
+    pool = ForkPool(api, cat, settings, namespace="ns")
+    assert len(pool.batch_fork(img, "sealed-2x4", 3, labels={"rq-ns": "ns"}, lifetime_s=600, timeout_s=5)) == 3
+    assert len(pool.batch_fork(img, "sealed-2x4", 3, labels={"rq-ns": "ns"}, lifetime_s=600, timeout_s=5)) == 3
+    assert len(refused) == 1
 
 
 def test_a_refused_batch_call_falls_back_to_single_forks(catalog):

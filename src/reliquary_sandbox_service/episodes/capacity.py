@@ -47,7 +47,10 @@ def capacity_report(manager: Any) -> dict[str, Any]:
     stale): call it from a worker thread."""
     settings = manager.settings
     host = getattr(manager, "host_facts", None) or {}
-    capacity = settings.episode_capacity
+    # A backend that cannot open a box now (Cathedral refusing for credit) reports a capacity of 0, as when an
+    # operator lowers it: validators stop sending episodes that would only fail to open, live ones run on.
+    blocked = getattr(manager.boxes, "unavailable", lambda: None)()
+    capacity = 0 if blocked else settings.episode_capacity
     active = manager.active_count()
     document = {
         "machine_id": settings.machine_id,
@@ -83,6 +86,8 @@ def capacity_report(manager: Any) -> dict[str, Any]:
             "max_transcript_bytes": settings.episode_max_transcript_bytes,
         },
     }
+    if blocked:                 # absent when open: older reports keep their bytes
+        document["unavailable"] = blocked
     resources = resources_report(settings, manager.store.reserving())
     if resources is not None:   # absent when nothing is accounted: older reports keep their bytes
         document["resources"] = resources
