@@ -50,8 +50,8 @@ class CustomerVersions:
 
     @staticmethod
     def _image(record: dict) -> str | None:
-        """The version's image, None for a Harbor version (each task names its own)."""
-        if record.get("format") == "harbor":
+        """The version's image, None for a Harbor or OpenEnv version (each task names its own)."""
+        if record.get("format") in ("harbor", "openenv"):
             return None
         image = record.get("image_digest")
         if (not isinstance(image, str) or not image.startswith(CUSTOMER_IMAGE_PREFIX)
