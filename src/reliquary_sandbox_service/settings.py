@@ -112,6 +112,9 @@ class Settings(BaseSettings):
     episode_envs: dict[str, str] = Field(default_factory=dict)
     # Per verifiers env (`verifiers:` entries only): VerifiersEnvOptions as JSON.
     episode_env_options: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    # Per env, the identity it is served under in place of its code's (episodes/pins.py): pinned across gateway
+    # changes that leave grading as it was, so open orders keep their gateways; dropped when grading changes.
+    episode_env_package_pins: dict[str, str] = Field(default_factory=dict)
     # Serve a verifiers env that is not an installed distribution (tests only).
     episode_allow_unpackaged_verifiers: bool = False
     episode_capacity: int = Field(default=4, ge=1, le=512)
@@ -369,6 +372,9 @@ class Settings(BaseSettings):
         ):
             raise ValueError("episode_envs maps env names to 'module:callable' entry points "
                              "or 'verifiers:<taskset-id>==<version>'")
+        for env in self.episode_env_package_pins:
+            if env not in self.episode_envs:
+                raise ValueError(f"episode_env_package_pins[{env!r}] names an env not in episode_envs")
         for env in self.episode_env_options:
             if not VERIFIERS_ENTRY.fullmatch(self.episode_envs.get(env, "")):
                 raise ValueError(f"episode_env_options[{env!r}] needs a verifiers entry in "
