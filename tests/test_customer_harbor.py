@@ -336,6 +336,24 @@ def test_a_harbor_version_with_a_task_outside_our_registry_is_refused(tmp_path):
     assert versions.images() == []
 
 
+def test_an_openenv_version_approves_each_task_image(tmp_path):
+    # Its record names no image (format "openenv"): each declaration names its env server image.
+    env_image = "registry.reliqua.ai/envs/designworld@sha256:" + "d" * 64
+    write_version(tmp_path, [{"format": "openenv", "key": "a", "index": 0, "image": env_image}], format="openenv")
+    versions = CustomerVersions(tmp_path)
+    image, tasks = versions.load("acct/tb3@" + "a" * 64)
+    assert image is None and len(tasks) == 1
+    assert versions.images() == [env_image]
+
+
+def test_an_openenv_version_with_a_task_outside_our_env_images_is_refused(tmp_path):
+    write_version(tmp_path, [{"format": "openenv", "key": "a", "index": 0, "image": IMAGE}], format="openenv")
+    versions = CustomerVersions(tmp_path)
+    with pytest.raises(CustomerVersionError, match="env server images"):
+        versions.load("acct/tb3@" + "a" * 64)
+    assert versions.images() == []
+
+
 HEALTH = {"command": "test -f /ready", "interval_sec": 2.0, "timeout_sec": 30.0, "start_period_sec": 10.0,
           "start_interval_sec": 1.0, "retries": 3}
 
