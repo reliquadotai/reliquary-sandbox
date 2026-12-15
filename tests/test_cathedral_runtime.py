@@ -35,6 +35,7 @@ class FakeCathedral:
         self.calls: list[tuple] = []
         self.created = 0
         self.stdout_override: str | None = None
+        self.stdout_cap = 16 * 1024**2  # Cathedral cuts a sync exec's stdout there (stdout_truncated)
         setuid = root / "rq-setuid"
         setuid.write_text('#!/bin/sh\nshift 2\nexec "$@"\n')  # ids ignored: tests run unprivileged
         setuid.chmod(0o755)
@@ -43,7 +44,8 @@ class FakeCathedral:
     def _map(self, text: str) -> str:
         if text.startswith("/work/"):  # a room's /work, where uploads land
             text = f"{self.root}{text}"
-        return text.replace(cr.HELPER, BUSYBOX).replace(cr.SETUID, str(self.root / "rq-setuid"))
+        return (text.replace(cr.ARCHIVE_DIR, str(self.root / "rq-out")).replace(cr.HELPER, BUSYBOX)
+                .replace(cr.SETUID, str(self.root / "rq-setuid")))
 
     def _run(self, body: dict, timeout: float) -> subprocess.Popen:
         argv = [self._map(arg) for arg in body["command"]]
@@ -113,6 +115,8 @@ class FakeCathedral:
         reply = self._reply(self._run(body, 0), body.get("stdin"), body["timeout_seconds"])
         if self.stdout_override is not None:
             reply["stdout"] = self.stdout_override
+        if len(reply["stdout"]) > self.stdout_cap:
+            reply["stdout"], reply["stdout_truncated"] = reply["stdout"][:self.stdout_cap], True
         return reply
 
     def start_exec(self, sid, body):
@@ -605,3 +609,78 @@ def test_the_runtime_says_why_no_box_can_open_while_credit_is_refused(setup):
     assert runtime.unavailable() is None
     pool.broke = True
     assert runtime.unavailable() == "cathedral_no_credit"
+
+
+def _members(data: bytes) -> dict[str, bytes]:
+    import io
+    import tarfile
+
+    with tarfile.open(fileobj=io.BytesIO(data)) as archive:
+        return {m.name: archive.extractfile(m).read() for m in archive.getmembers() if m.isfile()}
+
+
+def test_an_archive_past_cathedrals_output_cap_arrives_whole(setup, tmp_path, monkeypatch):
+    api, runtime, _, spec = setup
+    box = _box(runtime, spec)
+    monkeypatch.setattr(cr, "ARCHIVE_CHUNK", 16 * 1024)
+    api.stdout_cap = 64 * 1024  # a single exec could carry ~48 KiB of the tar
+    state = tmp_path / "state-dir"
+    state.mkdir()
+    blob = os.urandom(300 * 1024)
+    (state / "big.bin").write_bytes(blob)
+    member = str(state).lstrip("/")
+    data = runtime.tar_create(box, [member], 10 * 1024**2)
+    assert _members(data)[f"{member}/big.bin"] == blob
+    assert not list((api.root / "rq-out").iterdir())  # the box's copy is removed
+
+
+def test_a_large_archive_past_max_bytes_is_refused(setup, tmp_path, monkeypatch):
+    api, runtime, _, spec = setup
+    box = _box(runtime, spec)
+    monkeypatch.setattr(cr, "ARCHIVE_CHUNK", 16 * 1024)
+    state = tmp_path / "state-dir"
+    state.mkdir()
+    (state / "big.bin").write_bytes(os.urandom(200 * 1024))
+    with pytest.raises(ValueError):
+        runtime.tar_create(box, [str(state).lstrip("/")], 100 * 1024)
+    assert not list((api.root / "rq-out").iterdir())
+
+
+def test_a_missing_member_fails_the_archive_as_before(setup, tmp_path):
+    _, runtime, _, spec = setup
+    box = _box(runtime, spec)
+    with pytest.raises(OSError):
+        runtime.tar_create(box, [str(tmp_path / "absent").lstrip("/")], 1024**2)
+
+
+def _pid_namespace() -> list[str] | None:
+    """A command prefix that runs its command as PID 1 of a fresh PID namespace, or None."""
+    for prefix in (["unshare", "-rpf", "--mount-proc"], ["sudo", "-n", "unshare", "-pf", "--mount-proc"]):
+        try:
+            if subprocess.run([*prefix, "true"], capture_output=True, timeout=10).returncode == 0:
+                return prefix
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+    return None
+
+
+@pytest.mark.skipif(_pid_namespace() is None, reason="needs a PID namespace (unshare)")
+def test_stopping_the_agent_keeps_the_boot_child_of_an_init_and_kills_its_orphans(tmp_path):
+    # A box whose PID 1 is an init such as tini runs the image's command as its child, and exits (the room with it)
+    # when that child dies; a process the agent left behind is reparented to PID 1 later, and must not survive.
+    script = cr.STOP_PROCESSES.replace(cr.HELPER, BUSYBOX)
+    (tmp_path / "stop.sh").write_text(script)
+    init = f"""
+B={BUSYBOX}
+$B sleep 1000 & boot=$!
+$B sleep 2
+( $B sleep 1000 & echo $! > {tmp_path}/orphan )
+$B sleep 0.3
+$B sh {tmp_path}/stop.sh stop; echo stop=$?
+if $B kill -0 $boot 2>/dev/null; then echo boot=alive; else echo boot=dead; fi
+if $B kill -0 $($B cat {tmp_path}/orphan) 2>/dev/null; then echo orphan=alive; else echo orphan=dead; fi
+$B kill $boot 2>/dev/null
+"""
+    out = subprocess.run([*_pid_namespace(), BUSYBOX, "sh", "-c", init], capture_output=True, text=True,
+                         timeout=60).stdout.split()
+    assert out == ["stop=0", "boot=alive", "orphan=dead"]

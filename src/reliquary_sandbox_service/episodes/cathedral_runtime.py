@@ -38,6 +38,7 @@ from ..task_runtime import (
     TaskBoxRuntime,
     _bounded,
     _cut_by_budget,
+    _framed,
     _script,
 )
 from .cathedral_client import CathedralClient, CathedralError
@@ -56,6 +57,15 @@ STDIN_INLINE = 900_000
 """Base64 characters sent inline as the exec's stdin (Cathedral takes 1 MiB of text); larger
 input is uploaded to /work first."""
 CLK_TCK = 100
+ARCHIVE_DIR = HELPER_DIR + "/out"
+"""Where an archive is written in the box before it is read back in chunks (root's, sticky, unlistable)."""
+ARCHIVE_CHUNK = 8 * 1024**2
+"""Bytes of archive per exec: base64 in a sync exec's stdout, which Cathedral cuts at 16 MiB."""
+ARCHIVE_DIR_MAKE = _script(f'@B@ mkdir -p -m 1733 {ARCHIVE_DIR} && exec @B@ chmod 1733 {ARCHIVE_DIR}')
+ARCHIVE_WRITE = _script('umask 077; f=$1; shift; cd / || exit 2; @B@ tar -cf "$f" -- "$@" || exit $?; '
+                        '@B@ wc -c < "$f" && exec @B@ sha256sum "$f"')
+ARCHIVE_READ = _framed('exec @B@ dd if="$1" bs="$2" skip="$3" count=1 2>/dev/null')
+ARCHIVE_REMOVE = _script('exec @B@ rm -f -- "$1"')
 NOCWD = b"OCI runtime exec failed: failed to find initial working directory\n"
 _NO_DOCKER = object()
 
@@ -96,6 +106,10 @@ $B rm -f "$t.e" "$t.s"; case $i in -|@) ;; *) $B rm -f "$i" ;; esac
 # SIGKILL everything except PID 1 (the room's `sleep infinity`), this shell's ancestors and
 # the other children of the EXEC_WRAP running it (its base64 encoder). Cathedral starts each
 # exec from outside the room (parent pid 0), so the agent's leftovers are all the rest.
+BOOT_CHILD_TICKS = 100
+"""A child of PID 1 started within this many clock ticks (CLK_TCK) of it is the image's own command under an init
+such as tini, which exits, the room with it, when that child dies: STOP_PROCESSES keeps it. A process the agent
+leaves behind is reparented to PID 1 long after the room booted, and is killed."""
 STOP_PROCESSES = _script(
     'B=@B@; ppid() { q=; while read -r k v; do [ "$k" = PPid: ] && q=$v && break; done '
     '< "/proc/$1/status"; echo "$q"; }; '
@@ -104,11 +118,13 @@ STOP_PROCESSES = _script(
     'set -- $chain; wrap=${2:-}; '
     'if [ -n "$wrap" ]; then for d in /proc/[0-9]*; do c=${d#/proc/}; '
     '[ "$(ppid "$c" 2>/dev/null)" = "$wrap" ] && keep="$keep$c "; done; fi; '
+    'read -r s < /proc/1/stat; set -- ${s##*) }; boot=${20}; '
     'round=0; while [ "$round" -lt 20 ]; do round=$((round+1)); killed=0; '
     'for d in /proc/[0-9]*; do p=${d#/proc/}; case "$keep" in *" $p "*) continue;; esac; '
     'read -r s < "$d/stat" 2>/dev/null || continue; set -- ${s##*) }; [ "$1" = Z ] && continue; '
+    '[ "$2" = 1 ] && [ $((${20} - boot)) -le @W@ ] && continue; '
     '$B kill -s KILL "$p" 2>/dev/null && killed=1; done; '
-    '[ "$killed" = 0 ] && exit 0; $B sleep 0.05; done; exit 3')
+    '[ "$killed" = 0 ] && exit 0; $B sleep 0.05; done; exit 3').replace("@W@", str(BOOT_CHILD_TICKS))
 # A call that may outlive one exec runs detached: DETACH_WRAP starts JOB in its own session
 # (it survives the exec), then waits for it like WAIT_JOB, which later execs repeat. JOB
 # writes the encoded stdout, at most $5 bytes of each stream, and publishes the status last.
@@ -646,6 +662,56 @@ class CathedralBoxRuntime(TaskBoxRuntime):
         stopped = None if found.group(5) is None else found.group(5) == "0"
         return ExecResult(stdout[:output_limit], stderr[:output_limit], code, timed_out, truncated,
                           stopped)
+
+    def tar_create(self, box_id: str, members: list[str], max_bytes: int, *,
+                   user: str | None = None, timeout_s: float | None = None) -> bytes:
+        """As TaskBoxRuntime's, but the tar is written in the box (as `user`) and read back in
+        ARCHIVE_CHUNK pieces checked against its sha256: one exec's stdout cannot carry more
+        than Cathedral's cap (a larger archive lost its output and failed the box)."""
+        if not members:
+            raise ValueError("nothing to archive")
+        deadline = time.monotonic() + (300 if timeout_s is None else timeout_s)
+
+        def left(fixed: float) -> float:
+            return max(1.0, min(fixed, deadline - time.monotonic()))
+
+        uid = self._numeric_user(box_id, user)
+        made = self.exec(box_id, [HELPER, "sh", "-c", ARCHIVE_DIR_MAKE, "outdir"], timeout_s=left(30),
+                         output_limit=4096, user="0", workdir="/")
+        self._check_helper_result(box_id, made, "Preparing the archive directory")
+        if made.exit_code != 0:
+            raise InfraFault("The task box could not prepare its archive directory")
+        path = f"{ARCHIVE_DIR}/{secrets.token_hex(12)}.tar"
+        try:
+            wrote = self.exec(box_id, [HELPER, "sh", "-c", ARCHIVE_WRITE, "archive", path, *members],
+                              timeout_s=left(300), output_limit=4096, user=uid, workdir="/")
+            self._check_helper_result(box_id, wrote, "Archiving the state", budget=timeout_s is not None)
+            if wrote.exit_code != 0:
+                raise OSError(errno.EIO, "tar failed: " + wrote.stderr[-300:].decode("utf-8", "replace"))
+            facts = wrote.stdout.decode("ascii", "replace").split()
+            if len(facts) < 2 or not facts[0].isdigit() or not re.fullmatch(r"[0-9a-f]{64}", facts[1]):
+                raise OSError(errno.EIO, "the archive's size and digest could not be read")
+            size, digest = int(facts[0]), facts[1]
+            if size > max_bytes:
+                raise ValueError(f"the archive exceeds {max_bytes} bytes")
+            chunks = []
+            for index in range(-(-size // ARCHIVE_CHUNK)):
+                piece = self._framed_exec(box_id, ARCHIVE_READ, "read", [path, str(ARCHIVE_CHUNK), str(index)],
+                                          "Reading the archive", fixed=120, timeout_s=left(120),
+                                          output_limit=ARCHIVE_CHUNK, user=uid)
+                if piece.exit_code != 0 or piece.truncated:
+                    raise OSError(errno.EIO, "the archive could not be read back")
+                chunks.append(piece.stdout)
+            data = b"".join(chunks)
+            if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
+                raise OSError(errno.EIO, "the archive read back differs from the one written")
+            return data
+        finally:
+            try:
+                self.exec(box_id, [HELPER, "sh", "-c", ARCHIVE_REMOVE, "rm", path], timeout_s=left(30),
+                          output_limit=1024, user=uid, workdir="/")
+            except Exception as exc:  # noqa: BLE001 - the box is discarded after grading anyway
+                _log.warning("box %s: the archive %s was not removed: %s", box_id, path, exc)
 
     def restore_root(self, box_id: str, root: str, data: bytes, dest_root: str, *,
                      user: str | None = None, timeout_s: Callable[[], float | None] | None = None
