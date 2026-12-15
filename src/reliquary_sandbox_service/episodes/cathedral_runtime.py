@@ -56,6 +56,8 @@ WAIT_MAX_S = 35.0
 STDIN_INLINE = 900_000
 """Base64 characters sent inline as the exec's stdin (Cathedral takes 1 MiB of text); larger
 input is uploaded to /work first."""
+UPLOAD_CHUNK = 64 * 1024**2
+"""Bytes of one Files API upload: the proxy in front of Cathedral refuses a request body past ~100 MiB (413)."""
 CLK_TCK = 100
 ARCHIVE_DIR = HELPER_DIR + "/out"
 """Where an archive is written in the box before it is read back in chunks (root's, sticky, unlistable)."""
@@ -66,6 +68,7 @@ ARCHIVE_WRITE = _script('umask 077; f=$1; shift; cd / || exit 2; @B@ tar -cf "$f
                         '@B@ wc -c < "$f" && exec @B@ sha256sum "$f"')
 ARCHIVE_READ = _framed('exec @B@ dd if="$1" bs="$2" skip="$3" count=1 2>/dev/null')
 ARCHIVE_REMOVE = _script('exec @B@ rm -f -- "$1"')
+UPLOAD_APPEND = _script('@B@ cat -- "$1" >> "$2" || exit $?; exec @B@ rm -f -- "$1"')
 NOCWD = b"OCI runtime exec failed: failed to find initial working directory\n"
 _NO_DOCKER = object()
 
@@ -567,9 +570,9 @@ class CathedralBoxRuntime(TaskBoxRuntime):
                 encoded = base64.b64encode(stdin).decode()
                 if len(encoded) <= STDIN_INLINE:
                     mode, inline = "@", encoded
-                else:  # one Files API upload (raw bytes, /work only), removed after the call
+                else:  # Files API uploads (raw bytes, /work only), removed after the call
                     mode = f"/work/.rq-in.{nonce}"
-                    self.api.put_file(sandbox_id, mode, stdin)
+                    self._upload(sandbox_id, mode, stdin)
             env_all = {**record.get("env", {}), **(env or {})}
             if timeout_s <= SYNC_MAX_S and on_timeout is None:
                 body: dict[str, Any] = {
@@ -594,6 +597,19 @@ class CathedralBoxRuntime(TaskBoxRuntime):
             return self._result(box_id, reply, output_limit, timed_out)
         except CathedralError as exc:
             raise self.classify_failure(box_id, "Box execution failed", exc) from exc
+
+    def _upload(self, sandbox_id: str, path: str, data: bytes) -> None:
+        """`data` at `path` in one upload, or past UPLOAD_CHUNK in pieces appended there one by one."""
+        if len(data) <= UPLOAD_CHUNK:
+            self.api.put_file(sandbox_id, path, data)
+            return
+        piece = f"{path}.p"
+        for start in range(0, len(data), UPLOAD_CHUNK):
+            self.api.put_file(sandbox_id, piece, data[start:start + UPLOAD_CHUNK])
+            reply = self.api.exec(sandbox_id, {"command": [HELPER, "sh", "-c", UPLOAD_APPEND, "append", piece, path],
+                                               "env": {}, "timeout_seconds": 40})
+            if reply.get("exit_code") != 0:
+                raise InfraFault(f"The box could not join an uploaded input (exit {reply.get('exit_code')})")
 
     def _detached(self, sandbox_id: str, nonce: str, mode: str, timeout_s: float,
                   on_timeout: Callable[[], None] | None, drain_s: float, env: dict[str, str],
