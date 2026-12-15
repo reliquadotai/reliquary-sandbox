@@ -36,6 +36,7 @@ class FakeCathedral:
         self.created = 0
         self.stdout_override: str | None = None
         self.stdout_cap = 16 * 1024**2  # Cathedral cuts a sync exec's stdout there (stdout_truncated)
+        self.upload_cap = 100 * 1024**2  # its proxy refuses a larger request body (413)
         setuid = root / "rq-setuid"
         setuid.write_text('#!/bin/sh\nshift 2\nexec "$@"\n')  # ids ignored: tests run unprivileged
         setuid.chmod(0o755)
@@ -106,6 +107,8 @@ class FakeCathedral:
         return True
 
     def put_file(self, sid, path, data):
+        if len(data) > self.upload_cap:
+            raise CathedralError(413, "http_error", "Payload Too Large")
         Path(self._map(path)).write_bytes(data)
 
     # execs
@@ -239,6 +242,18 @@ def test_exec_binary_stdin_inline_and_uploaded(setup, monkeypatch):
     monkeypatch.setattr(cr, "STDIN_INLINE", 16)
     assert runtime.exec(box, ["cat"], timeout_s=10, output_limit=10_000, stdin=data).stdout == data
     assert not list((api.root / "work").glob(".rq-in.*"))  # the upload is removed
+
+
+def test_stdin_past_the_upload_cap_arrives_whole(setup, monkeypatch):
+    api, runtime, _, spec = setup
+    box = _box(runtime, spec)
+    monkeypatch.setattr(cr, "STDIN_INLINE", 16)
+    monkeypatch.setattr(cr, "UPLOAD_CHUNK", 1000)
+    api.upload_cap = 1500  # one upload of the whole input would be refused
+    data = os.urandom(4321)
+    result = runtime.exec(box, ["cat"], timeout_s=10, output_limit=10_000, stdin=data)
+    assert result.exit_code == 0 and result.stdout == data
+    assert not list((api.root / "work").glob(".rq-in.*"))  # every piece and the joined input are removed
 
 
 def test_output_limit_truncates(setup):
