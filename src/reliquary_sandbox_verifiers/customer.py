@@ -32,6 +32,7 @@ Limits and timeouts come from the declaration through the bridge's own rules (`d
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import os
@@ -256,9 +257,22 @@ def sandbox_task(split: str, index: int) -> SandboxTask:
     if image is None and tasks[index].get("format") == "openenv":  # an env server, played over its /ws
         from .customer_openenv import task_from_openenv
 
-        return task_from_openenv(tasks[index])
-    if image is None:  # a Harbor version: each task names its image and grades with its own tests
+        task = task_from_openenv(tasks[index])
+    elif image is None:  # a Harbor version: each task names its image and grades with its own tests
         from .customer_harbor import task_from_harbor
 
-        return task_from_harbor(tasks[index])
-    return task_from_declaration(tasks[index], image=image)
+        task = task_from_harbor(tasks[index])
+    else:
+        task = task_from_declaration(tasks[index], image=image)
+    return _with_env_spec(task, tasks[index])
+
+
+def _with_env_spec(task: SandboxTask, declared: dict) -> SandboxTask:
+    """`task` with the env spec a reliquary-tools/3 session signs; unchanged when it has none."""
+    from reliquary_sandbox_service.episodes.env_spec_build import build_env_spec
+
+    built = build_env_spec(declared, tools=task.tools)
+    if built is None:
+        return task
+    env_spec, routes = built
+    return dataclasses.replace(task, env_spec=env_spec, function_routes=routes)
