@@ -270,7 +270,8 @@ def _edit_within(boxes: Any, box_id: str, task: SandboxTask, arguments: dict[str
 
 _B64 = r"(?:[A-Za-z0-9+/=]|\\/)"  # JSON may escape `/` as `\/`
 _IMAGE_RUN = re.compile(  # a data URI (even cut short), or a bare base64 png/jpeg/gif/webp blob
-    rf"data:image/[^;,\s\"]*;base64,{_B64}*"
+    # Every part is bounded or stops at a character the next start cannot use: linear in the text.
+    rf"data:image/[A-Za-z0-9.+-]{{1,64}};base64,{_B64}*"
     rf"|(?<![A-Za-z0-9+/])(?:iVBORw0KGgo|/9j/|R0lGOD|UklGR){_B64}{{64,}}")
 
 

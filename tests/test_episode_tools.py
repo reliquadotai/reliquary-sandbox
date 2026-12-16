@@ -333,3 +333,26 @@ def test_an_answer_past_the_box_limit_keeps_no_base64_only_placeholders():
 def test_a_cut_answer_without_images_is_only_cut():
     outcome = function(_StepBoxes(b"z" * 5000), "step", "step", {}, cap=1024, image_bytes=1024)
     assert outcome.output == "z" * 1024 and outcome.truncated and outcome.images == ()
+
+
+_SCRUB_TIMED = """
+import sys, time
+from reliquary_sandbox_service.episodes.tools import scrub_images
+text = sys.argv[1] * (4 * 1024**2 // len(sys.argv[1]))
+started = time.monotonic()
+scrub_images(text)
+print(time.monotonic() - started)
+"""
+
+
+@pytest.mark.parametrize("unit", ["data:image/", "data:image/png;base64", "data:image/" + "a" * 70,
+                                  "/9j/" + "A" * 60 + "!", "iVBORw0KGgo!", "x/9j/AAAA", "iVBORw0KGgo",
+                                  "\\/9j\\/"])
+def test_scrubbing_box_controlled_text_stays_linear(unit):
+    import subprocess
+    import sys
+
+    # In a child killed at 30 s: a quadratic scrub of 4 MiB would run for hours.
+    done = subprocess.run([sys.executable, "-c", _SCRUB_TIMED, unit], capture_output=True, text=True,
+                          timeout=30, check=True)
+    assert float(done.stdout) < 2
