@@ -57,7 +57,7 @@ from reliquary_sandbox.episode_task import SandboxTask
 from reliquary_sandbox.observation import MAX_ARGUMENT_BYTES, tools_version
 from reliquary_sandbox_service.settings import approved_episode_images
 
-from ..settings import egress_env, transcript_reserve_bytes
+from ..settings import RECORD_OVERHEAD_BYTES, egress_env, transcript_reserve_bytes
 from ..task_runtime import BoxFault, BoxSpec, InfraFault
 from .grader import RETRY_MARGIN_S, Grader, run_step
 from .registry import TaskRegistry, TaskResolutionError, task_fingerprint
@@ -368,17 +368,26 @@ class EpisodeManager:
         last = self.store.last_record(episode_id)
         return last if last is not None and last["body"]["kind"] == "final" else None
 
+    def _reserve(self, functions: bool) -> int:
+        """`transcript_reserve_bytes` for this machine; a reliquary-tools/3 call may also carry images."""
+        settings = self.settings
+        if functions:
+            return transcript_reserve_bytes(settings.episode_output_cap_bytes,
+                                            settings.episode_call_image_bytes,
+                                            settings.episode_call_images_max)
+        return transcript_reserve_bytes(settings.episode_output_cap_bytes)
+
     def _over_transcript(self, episode: dict[str, Any]) -> bool:
         """Whether one more worst-case call and the final might not fit the cap any more
         (`transcript_bytes` counts the transcript as validators receive it)."""
-        settings = self.settings
-        if "function_routes" in episode:  # a reliquary-tools/3 call may also carry its images
-            reserve = transcript_reserve_bytes(settings.episode_output_cap_bytes,
-                                               settings.episode_call_image_bytes,
-                                               settings.episode_call_images_max)
-        else:
-            reserve = transcript_reserve_bytes(settings.episode_output_cap_bytes)
-        return (episode.get("transcript_bytes", 0) + reserve
+        return (episode.get("transcript_bytes", 0) + self._reserve("function_routes" in episode)
+                > self.settings.episode_max_transcript_bytes)
+
+    def _no_room_for_a_call(self, token: Any, env_spec: dict[str, Any]) -> bool:
+        """Whether a reliquary-tools/3 record 0 carrying `env_spec` would leave the transcript too
+        little for one call (`_over_transcript` would close the episode before its first)."""
+        record0 = len(dump_record(env_spec).encode("utf-8")) + RECORD_OVERHEAD_BYTES
+        return (transcript_frame_bytes(token) + record0 + self._reserve(True)
                 > self.settings.episode_max_transcript_bytes)
 
     def _closed_error(self, episode_id: str, message: str, status_code: int = 409):
@@ -460,6 +469,10 @@ class EpisodeManager:
             raise self._refuse_signed(claims, digest, token, 422,
                                       "the task has no env spec for the token's tools version",
                                       "tools_version_unsupported")
+        if claims.tools_version is not None and self._no_room_for_a_call(token, task.env_spec):
+            raise self._refuse_signed(claims, digest, token, 422,
+                                      "the task's env spec leaves no room in the transcript for a call",
+                                      "task_refused")
         if task.image != claims.image:
             raise self._refuse_signed(claims, digest, token, 422,
                                       "the token's image is not this task's image", "task_refused")

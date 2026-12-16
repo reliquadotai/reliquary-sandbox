@@ -317,8 +317,19 @@ def test_a_lone_surrogate_in_the_answer_still_gives_signable_text():
     assert json.loads(stripped) == ["\ud800", "<image 1>"] and images == [PNG]
 
 
-def test_an_answer_past_the_box_limit_is_cut_text_without_images():
-    big = "data:image/png;base64," + "A" * 4096
-    outcome = function(_StepBoxes(json.dumps([big, big]).encode()), "mcp", "look", {}, cap=1024,
-                       image_bytes=4096)
-    assert outcome.images == () and outcome.truncated and len(outcome.output) == 1024
+def test_an_answer_past_the_box_limit_keeps_no_base64_only_placeholders():
+    over = "<image {} omitted: over the per-call image limit>"
+    png = "data:image/png;base64,iVBORw0KGgo" + "A" * 3000
+    bare = {"type": "image", "data": "/9j/4AAQSkZJRg" + "B" * 3000, "mimeType": "image/jpeg"}
+    answer = json.dumps({"a": png, "b": "log line", "c": bare, "d": png}).encode()
+    outcome = function(_StepBoxes(answer), "mcp", "look", {}, cap=1024, image_bytes=6500)
+    assert outcome.images == () and outcome.truncated
+    assert "base64" not in outcome.output and "AAAA" not in outcome.output and "BBBB" not in outcome.output
+    assert outcome.output == ('{"a": "' + over.format(1) + '", "b": "log line", "c": {"type": "image", "data": "'
+                              + over.format(2) + '", "mimeType": "image/jpeg"}, "d": "' + over.format(3))
+    assert len(outcome.output.encode()) <= 1024
+
+
+def test_a_cut_answer_without_images_is_only_cut():
+    outcome = function(_StepBoxes(b"z" * 5000), "step", "step", {}, cap=1024, image_bytes=1024)
+    assert outcome.output == "z" * 1024 and outcome.truncated and outcome.images == ()

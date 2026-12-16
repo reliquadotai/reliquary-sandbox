@@ -501,3 +501,35 @@ def test_a_token_without_tools_version_opens_as_before(tmp_path, monkeypatch):
     body = h.open()["record"]["body"]
     assert "env_spec" not in body and body["tools"] == ["bash", "edit"]
     assert body["tools_version"] == TOOLS_VERSION
+
+
+def test_a_functions_token_whose_env_spec_leaves_no_room_for_a_call_is_refused_signed(tmp_path, monkeypatch):
+    spec, routes = _with_env_spec(monkeypatch)
+    big = {**spec, "functions": [{**spec["functions"][0], "description": "d" * (3 * 1024**2 + 512 * 1024)},
+                                 *spec["functions"][1:]]}
+    original = fake_episode_env.sandbox_task
+    monkeypatch.setattr(fake_episode_env, "sandbox_task",
+                        lambda split, index: dataclasses.replace(original(split, index), env_spec=big))
+    h = build(tmp_path)
+    token = h.token(tools_version="reliquary-tools/3")
+    with pytest.raises(HTTPException) as refused:
+        h.manager.open(token)
+    assert refused.value.status_code == 422
+    receipt = base64.b64decode(refused.value.headers[OPEN_REFUSAL_HEADER])
+    assert json.loads(receipt)["document"]["reason"] == "task_refused"
+    assert h.boxes.specs == {}
+    # The same spec without a tools/3 token opens as a legacy session (its spec is not signed).
+    assert h.open("s-2")["record"]["body"]["tools"] == ["bash", "edit"]
+
+
+def test_a_functions_token_with_room_for_a_call_opens(tmp_path, monkeypatch):
+    spec, routes = _with_env_spec(monkeypatch)
+    big = {**spec, "functions": [{**spec["functions"][0], "description": "d" * (2 * 1024**2)},
+                                 *spec["functions"][1:]]}
+    original = fake_episode_env.sandbox_task
+    monkeypatch.setattr(fake_episode_env, "sandbox_task",
+                        lambda split, index: dataclasses.replace(original(split, index), env_spec=big))
+    h = build(tmp_path)
+    key = h.open(tools_version="reliquary-tools/3")["episode_key"]
+    body = h.manager.call("s-1", key, 0, 0, "bash", {"command": "echo hi"})["record"]["body"]
+    assert body["output"] == "hi\n"

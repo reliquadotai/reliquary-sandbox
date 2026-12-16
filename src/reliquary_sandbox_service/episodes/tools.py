@@ -268,6 +268,25 @@ def _edit_within(boxes: Any, box_id: str, task: SandboxTask, arguments: dict[str
     return ToolOutcome(f"Edited {path}", 0, False, False)
 
 
+_B64 = r"(?:[A-Za-z0-9+/=]|\\/)"  # JSON may escape `/` as `\/`
+_IMAGE_RUN = re.compile(  # a data URI (even cut short), or a bare base64 png/jpeg/gif/webp blob
+    rf"data:image/[^;,\s\"]*;base64,{_B64}*"
+    rf"|(?<![A-Za-z0-9+/])(?:iVBORw0KGgo|/9j/|R0lGOD|UklGR){_B64}{{64,}}")
+
+
+def scrub_images(text: str) -> str:
+    """Text an answer cut short left behind, each image in it (`_IMAGE_RUN`) replaced by
+    OVER_LIMIT, k from 1 in text order."""
+    count = 0
+
+    def omitted(_: re.Match) -> str:
+        nonlocal count
+        count += 1
+        return OVER_LIMIT.format(count)
+
+    return _IMAGE_RUN.sub(omitted, text)
+
+
 def _cut(text: str, cap: int) -> tuple[str, bool]:
     data = text.encode("utf-8")
     return (text, False) if len(data) <= cap else (data[:cap].decode("utf-8", "replace"), True)
@@ -292,6 +311,9 @@ def run_function(boxes: Any, box_id: str, task: SandboxTask, route: str | None, 
     result = boxes.bash(box_id, uuid.uuid4().hex, step_command(action), timeout_s=timeout_s,
                         output_limit=limit, env={}, workdir=task.workdir, user=task.user)
     raw, cut_in_box = assemble_output(result.stdout, result.stderr, limit, result.truncated)
-    text, images = split_output_images(raw, images_max=images_max, image_bytes=image_bytes)
+    if cut_in_box:  # no longer whole JSON: drop every image, never record its base64 as text
+        text, images = scrub_images(raw), []
+    else:
+        text, images = split_output_images(raw, images_max=images_max, image_bytes=image_bytes)
     output, cut = _cut(text, output_cap)
     return FunctionOutcome(output, tuple(images), result.exit_code, cut_in_box or cut, result.timed_out)
