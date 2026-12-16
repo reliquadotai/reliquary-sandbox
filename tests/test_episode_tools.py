@@ -284,6 +284,32 @@ def test_split_moves_every_image_shape_out_in_canonical_order():
     assert images == ["data:image/gif;base64,R0lGODlhAQ==", PNG, "data:image/jpeg;base64,iVBORw0KGgo="]
 
 
+def test_a_real_openenv_mcp_image_content_is_split_whatever_optional_keys_it_carries():
+    # designworld view_reference answer as openenv-core serialises it (pydantic names: `meta`)
+    jpeg = "/9j/4AAQSkZJRgABAQ=="
+    answer = {"done": False, "observation": {"error": None, "metadata": {}, "result": {
+        "content": [{"annotations": None, "data": jpeg, "meta": None, "mimeType": "image/jpeg",
+                     "type": "image"}],
+        "data": None, "is_error": False, "meta": None, "structured_content": None},
+        "tool_name": "view_reference"}, "reward": 0.0}
+    stripped, images = tools_module.split_output_images(json.dumps(answer), images_max=8, image_bytes=1024)
+    assert images == ["data:image/jpeg;base64," + jpeg]
+    assert json.loads(stripped)["observation"]["result"] == {
+        "content": ["<image 1>"], "data": None, "is_error": False, "meta": None, "structured_content": None}
+    other = {"type": "image", "data": jpeg, "mimeType": "image/png", "_meta": {"k": 1},
+             "annotations": {"audience": ["user"]}}
+    assert tools_module.split_output_images(json.dumps([other]), images_max=8, image_bytes=1024)[1] == [
+        "data:image/png;base64," + jpeg]
+
+
+@pytest.mark.parametrize("node", [{"type": "image", "data": None, "mimeType": "image/png", "meta": None},
+                                  {"type": "image", "data": "iVBORw0KGgo=", "mimeType": None, "meta": None},
+                                  {"type": "text", "data": "iVBORw0KGgo=", "mimeType": "image/png"}])
+def test_an_object_without_the_image_shape_stays_as_it_is(node):
+    text = json.dumps([node])
+    assert tools_module.split_output_images(text, images_max=8, image_bytes=1024) == (text, [])
+
+
 @pytest.mark.parametrize("text", ["plain output\n", '{"observation": "no image"}', "[1, 2", ""])
 def test_text_without_images_comes_back_unchanged(text):
     assert tools_module.split_output_images(text, images_max=8, image_bytes=1024) == (text, [])

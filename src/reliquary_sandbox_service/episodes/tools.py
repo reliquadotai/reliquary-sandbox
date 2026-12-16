@@ -128,13 +128,13 @@ class FunctionOutcome:
 OVER_LIMIT = "<image {} omitted: over the per-call image limit>"
 OTHER_FORMAT = "<image omitted: not a png, jpeg, webp or gif image>"
 _IMAGE_STRING = re.compile(r"data:image/[^;,]*;base64,")
-_MCP_IMAGE_KEYS = frozenset({"type", "data", "mimeType", "annotations", "_meta"})
 _WHITESPACE = re.compile(r"\s+")
 
 
 def _image_of(node: Any) -> str | None:
     """The node's image as a data URI; "" for an image in a format a record cannot hold; None when not
-    an image (a data URI string, `{"type": "image", "data", "mime"}` or MCP ImageContent)."""
+    an image (a data URI string, `{"type": "image", "data", "mime"}` or MCP ImageContent: known by
+    type, data and mimeType, whatever optional keys it carries, e.g. `annotations`, `_meta` or `meta`)."""
     if isinstance(node, str):
         if not _IMAGE_STRING.match(node):
             return None
@@ -142,7 +142,7 @@ def _image_of(node: Any) -> str | None:
     elif isinstance(node, dict) and node.get("type") == "image" and isinstance(node.get("data"), str):
         if set(node) <= {"type", "data", "mime"}:
             mime = node.get("mime", "image/png")
-        elif set(node) <= _MCP_IMAGE_KEYS and isinstance(node.get("mimeType"), str):
+        elif isinstance(node.get("mimeType"), str):
             mime = node["mimeType"]
         else:
             return None
