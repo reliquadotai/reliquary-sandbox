@@ -320,3 +320,11 @@ def test_capacity_report_lists_the_tools_versions_served(tmp_path):
 
     document = fresh(build(tmp_path))["document"]
     assert document["tools_versions"] == list(TOOLS_VERSIONS)
+
+
+def test_a_machine_without_room_for_tools_v3_does_not_list_it(tmp_path):
+    from reliquary_sandbox_service.settings import transcript_reserve_bytes
+
+    h = build(tmp_path, episode_max_transcript_bytes=transcript_reserve_bytes(65536) + 512 * 1024)
+    document = fresh(h)["document"]
+    assert document["tools_versions"] == ["reliquary-tools/1", "reliquary-tools/2"]

@@ -69,7 +69,8 @@ def capacity_report(manager: Any) -> dict[str, Any]:
         # that resolves tasks with its own copy of the options can refuse a mismatch.
         "env_options_sha256": manager.registry.options_digests(),
         "tools_version": TOOLS_VERSION,
-        "tools_versions": list(TOOLS_VERSIONS),
+        "tools_versions": [v for v in TOOLS_VERSIONS
+                           if getattr(manager, "serves_tools_v3", True) or v != "reliquary-tools/3"],
         "runsc_version": host.get("runsc_version"),
         "busybox_version": host.get("busybox_version"),
         "helper_busybox_sha256": settings.episode_helper_busybox_sha256,

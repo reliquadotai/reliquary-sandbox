@@ -57,7 +57,7 @@ from reliquary_sandbox.episode_task import SandboxTask
 from reliquary_sandbox.observation import MAX_ARGUMENT_BYTES, tools_version
 from reliquary_sandbox_service.settings import approved_episode_images
 
-from ..settings import RECORD_OVERHEAD_BYTES, egress_env, transcript_reserve_bytes
+from ..settings import RECORD_OVERHEAD_BYTES, egress_env, serves_tools_v3, transcript_reserve_bytes
 from ..task_runtime import BoxFault, BoxSpec, InfraFault
 from .grader import RETRY_MARGIN_S, Grader, run_step
 from .registry import TaskRegistry, TaskResolutionError, task_fingerprint
@@ -208,6 +208,11 @@ class EpisodeManager:
         self._tasks: dict[str, SandboxTask] = {}
         """Resolved tasks of live episodes (resolved again after a restart)."""
         self.secret = load_machine_secret(settings.state_dir)
+        self.serves_tools_v3 = serves_tools_v3(settings)
+        if not self.serves_tools_v3:
+            _log.warning("episode_max_transcript_bytes cannot hold a reliquary-tools/3 call with "
+                         "episode_call_image_bytes of images: serving reliquary-tools/1 and /2 only "
+                         "(raise the cap or lower episode_output_cap_bytes / episode_call_image_bytes)")
         self.host_facts: dict[str, Any] = {}
         """The last successful `boxes.preflight()` (runsc and busybox versions),
         reported in the signed capacity report; set by the factory and readiness."""
@@ -465,6 +470,10 @@ class EpisodeManager:
         if resolved is None:
             raise self._refuse_signed(claims, digest, token, 422, unresolvable, "task_refused")
         task = resolved.task
+        if claims.tools_version is not None and not self.serves_tools_v3:
+            raise self._refuse_signed(claims, digest, token, 422,
+                                      "this machine's transcript cap does not serve the token's tools version",
+                                      "tools_version_unsupported")
         if claims.tools_version is not None and task.env_spec is None:
             raise self._refuse_signed(claims, digest, token, 422,
                                       "the task has no env spec for the token's tools version",

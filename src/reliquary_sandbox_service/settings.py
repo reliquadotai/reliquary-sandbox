@@ -40,6 +40,18 @@ def transcript_reserve_bytes(output_cap_bytes: int, image_bytes: int = 0, images
     return call + FINAL_FACTS_BYTES + RECORD_OVERHEAD_BYTES
 
 
+TRANSCRIPT_ROOM_BYTES = 128 * 1024
+"""What the cap must leave past the reserve (`validate_transcript_room`)."""
+
+
+def serves_tools_v3(settings: Any) -> bool:
+    """Whether the transcript cap holds a reliquary-tools/3 call full of images and the final
+    with room to spare; when not, the machine serves only the legacy tools versions."""
+    return (settings.episode_max_transcript_bytes - transcript_reserve_bytes(
+        settings.episode_output_cap_bytes, settings.episode_call_image_bytes,
+        settings.episode_call_images_max) >= TRANSCRIPT_ROOM_BYTES)
+
+
 def _http_url(value: str, name: str, allow_path: bool) -> str:
     from urllib.parse import urlparse
 
@@ -321,12 +333,10 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def validate_transcript_room(self):
         if (self.episode_max_transcript_bytes - transcript_reserve_bytes(
-                self.episode_output_cap_bytes, self.episode_call_image_bytes,
-                self.episode_call_images_max) < 128 * 1024):
-            raise ValueError("episode_max_transcript_bytes must exceed transcript_reserve_bytes("
-                             "episode_output_cap_bytes, episode_call_image_bytes, "
-                             "episode_call_images_max) by 128 KiB (lower episode_output_cap_bytes "
-                             "or episode_call_image_bytes)")
+                self.episode_output_cap_bytes) < TRANSCRIPT_ROOM_BYTES):
+            raise ValueError("episode_max_transcript_bytes must exceed "
+                             "transcript_reserve_bytes(episode_output_cap_bytes) by 128 KiB "
+                             "(lower episode_output_cap_bytes)")
         return self
 
     @model_validator(mode="after")

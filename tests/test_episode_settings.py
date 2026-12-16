@@ -89,18 +89,20 @@ def test_the_transcript_cap_must_leave_room_for_one_more_call_and_the_final():
         Settings(tokens={"evals": "e" * 32}, episode_max_transcript_bytes=reserve)
 
 
-def test_the_transcript_cap_must_also_leave_room_for_a_call_full_of_images():
-    from reliquary_sandbox_service.settings import transcript_reserve_bytes
+def test_a_cap_without_room_for_a_call_full_of_images_boots_without_tools_v3():
+    from reliquary_sandbox_service.settings import serves_tools_v3, transcript_reserve_bytes
 
     settings = Settings(tokens={"evals": "e" * 32})
     assert (settings.episode_call_images_max, settings.episode_call_image_bytes) == (8, 4 * 1024**2)
+    assert serves_tools_v3(settings)
     legacy = transcript_reserve_bytes(65536)
     full = transcript_reserve_bytes(65536, image_bytes=4 * 1024**2, images_max=8)
     assert full >= legacy + 4 * 1024**2 + 8 * 3
-    with pytest.raises(ValidationError):  # room for a legacy call, not for one with 4 MiB of images
-        Settings(tokens={"evals": "e" * 32}, episode_max_transcript_bytes=legacy + 512 * 1024)
-    Settings(tokens={"evals": "e" * 32}, episode_max_transcript_bytes=legacy + 512 * 1024,
-             episode_call_image_bytes=256 * 1024)
+    # Room for a legacy call, not for one with 4 MiB of images: boots, serves legacy only.
+    short = Settings(tokens={"evals": "e" * 32}, episode_max_transcript_bytes=legacy + 512 * 1024)
+    assert not serves_tools_v3(short)
+    assert serves_tools_v3(Settings(tokens={"evals": "e" * 32}, episode_max_transcript_bytes=legacy + 512 * 1024,
+                                    episode_call_image_bytes=256 * 1024))
     with pytest.raises(ValidationError):  # a call record holds at most 8 images
         Settings(tokens={"evals": "e" * 32}, episode_call_images_max=9)
 

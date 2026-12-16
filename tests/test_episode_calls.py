@@ -548,7 +548,7 @@ def _functions_session(tmp_path, monkeypatch, answer, **settings):
     import fake_episode_env
     from test_env_spec_build import designworld
 
-    from reliquary_sandbox_service.episodes.env_spec_build import build_env_spec
+    from reliquary_sandbox.env_spec_build import build_env_spec
 
     spec, routes = build_env_spec(designworld())
     original = fake_episode_env.sandbox_task

@@ -35,6 +35,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import logging
 import os
 import re
 from types import SimpleNamespace
@@ -57,6 +58,8 @@ from .declaration import (
     prepare_timeout_s,
     task_limits,
 )
+
+_log = logging.getLogger(__name__)
 
 __all__ = ["CUSTOMER_IMAGE_PREFIX", "CustomerVersions", "RUNNER", "approved_images", "sandbox_task",
            "task_from_declaration"]
@@ -264,15 +267,17 @@ def sandbox_task(split: str, index: int) -> SandboxTask:
         task = task_from_harbor(tasks[index])
     else:
         task = task_from_declaration(tasks[index], image=image)
-    return _with_env_spec(task, tasks[index])
+    return _with_env_spec(task, tasks[index], f"{split}[{index}]")
 
 
-def _with_env_spec(task: SandboxTask, declared: dict) -> SandboxTask:
-    """`task` with the env spec a reliquary-tools/3 session signs; unchanged when it has none."""
-    from reliquary_sandbox_service.episodes.env_spec_build import build_env_spec
+def _with_env_spec(task: SandboxTask, declared: dict, where: str) -> SandboxTask:
+    """`task` with the env spec a reliquary-tools/3 session signs; unchanged when it has none
+    (never raises: the client's build bounds and catches its customer input)."""
+    from reliquary_sandbox.env_spec_build import build_env_spec_explained
 
-    built = build_env_spec(declared, tools=task.tools)
+    built, reason = build_env_spec_explained(declared, tools=task.tools)
     if built is None:
+        _log.warning("customer task %s has no env spec (reliquary-tools/3 refused): %s", where, reason)
         return task
     env_spec, routes = built
     return dataclasses.replace(task, env_spec=env_spec, function_routes=routes)

@@ -462,7 +462,7 @@ def test_a_machine_secret_owned_by_someone_else_is_refused(tmp_path, monkeypatch
 def _with_env_spec(monkeypatch, with_spec=True):
     from test_env_spec_build import harbor
 
-    from reliquary_sandbox_service.episodes.env_spec_build import build_env_spec
+    from reliquary_sandbox.env_spec_build import build_env_spec
 
     original = fake_episode_env.sandbox_task
     built = build_env_spec(harbor()) if with_spec else None
@@ -533,3 +533,36 @@ def test_a_functions_token_with_room_for_a_call_opens(tmp_path, monkeypatch):
     key = h.open(tools_version="reliquary-tools/3")["episode_key"]
     body = h.manager.call("s-1", key, 0, 0, "bash", {"command": "echo hi"})["record"]["body"]
     assert body["output"] == "hi\n"
+
+
+def _short_cap():
+    from reliquary_sandbox_service.settings import transcript_reserve_bytes
+
+    return {"episode_max_transcript_bytes": transcript_reserve_bytes(65536) + 512 * 1024}
+
+
+def test_a_machine_without_room_for_tools_v3_refuses_a_functions_token_signed(tmp_path, monkeypatch):
+    _with_env_spec(monkeypatch)
+    h = build(tmp_path, **_short_cap())
+    token = h.token(tools_version="reliquary-tools/3")
+    with pytest.raises(HTTPException) as refused:
+        h.manager.open(token)
+    assert refused.value.status_code == 422
+    receipt = base64.b64decode(refused.value.headers[OPEN_REFUSAL_HEADER])
+    assert json.loads(receipt)["document"]["reason"] == "tools_version_unsupported"
+    assert h.boxes.specs == {}
+    assert h.open("s-2")["record"]["body"]["tools"] == ["bash", "edit"]  # legacy unchanged
+
+
+def test_a_machine_without_room_for_tools_v3_warns_once_at_start(tmp_path, caplog):
+    import logging
+
+    with caplog.at_level(logging.WARNING, logger="reliquary_sandbox_service.episodes.manager"):
+        build(tmp_path, **_short_cap())
+    warned = [r for r in caplog.records if "reliquary-tools/3" in r.getMessage()]
+    assert len(warned) == 1
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="reliquary_sandbox_service.episodes.manager"):
+        (tmp_path / "full").mkdir()
+        build(tmp_path / "full")
+    assert not [r for r in caplog.records if "reliquary-tools/3" in r.getMessage()]
