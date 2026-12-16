@@ -532,3 +532,100 @@ def test_a_helper_cut_by_the_call_budget_is_recorded_not_box_failed(h, monkeypat
                               {"path": "a.txt", "old_str": "41", "new_str": "42"})
     assert response["record"]["body"]["timed_out"] and response["final"] is None
     assert h.manager.store.get("s-1")["status"] == "RUNNING"
+
+
+# -- reliquary-tools/3: calls routed by function, images signed apart from the text -----------------
+
+SCREEN = "data:image/png;base64," + "A" * (200 * 1024)
+
+
+def _functions_session(tmp_path, monkeypatch, answer, **settings):
+    """A reliquary-tools/3 episode on an MCP task whose env server answers every call with `answer`."""
+    import dataclasses
+    import json
+    from types import SimpleNamespace
+
+    import fake_episode_env
+    from test_env_spec_build import designworld
+
+    from reliquary_sandbox_service.episodes.env_spec_build import build_env_spec
+
+    spec, routes = build_env_spec(designworld())
+    original = fake_episode_env.sandbox_task
+    monkeypatch.setattr(fake_episode_env, "sandbox_task", lambda split, index: dataclasses.replace(
+        original(split, index), env_spec=spec, function_routes=routes))
+    h = build(tmp_path, **settings)
+    plain = h.boxes.bash
+    seen = []
+
+    def bash(box_id, call_id, command, **kwargs):
+        if not command.startswith("python3 -I "):
+            return plain(box_id, call_id, command, **kwargs)
+        seen.append(kwargs["output_limit"])
+        out = json.dumps(answer).encode()
+        return SimpleNamespace(stdout=out[:kwargs["output_limit"]], stderr=b"", exit_code=0,
+                               truncated=len(out) > kwargs["output_limit"], timed_out=False)
+
+    monkeypatch.setattr(h.boxes, "bash", bash)
+    key = h.open(tools_version="reliquary-tools/3")["episode_key"]
+    return h, key, seen
+
+
+def test_a_screenshot_is_recorded_as_an_image_not_cut_text(tmp_path, monkeypatch):
+    answer = {"observation": {"content": [{"type": "image", "data": SCREEN.split(",", 1)[1],
+                                           "mimeType": "image/png"},
+                                          {"type": "text", "text": "x" * (100 * 1024)}]}}
+    h, key, seen = _functions_session(tmp_path, monkeypatch, answer)
+    body = h.manager.call("s-1", key, 0, 0, "view_reference", {})["record"]["body"]
+    assert body["images"] == [SCREEN]
+    assert len(body["output"].encode()) == 64 * 1024 and body["truncated"]
+    assert '"<image 1>"' in body["output"] and "base64" not in body["output"]
+    assert seen == [64 * 1024 + 4 * 1024**2]
+    assert h.verify("s-1", require_graded=False).reasons == (Reason.NO_FINAL,)
+    # After a restart the session still routes by function and signs images apart.
+    again = restarted(h)
+    again.manager.reconcile()
+    body = again.manager.call("s-1", key, 1, 0, "view_reference", {})["record"]["body"]
+    assert body["images"] == [SCREEN] and seen == [64 * 1024 + 4 * 1024**2] * 2
+
+
+def test_images_past_the_call_budget_become_placeholders(tmp_path, monkeypatch):
+    # The whole answer fits the box's limit (text cap + image bytes); its third image is over the count.
+    answer = {"observation": {"screens": [SCREEN] * 3}}
+    h, key, _ = _functions_session(tmp_path, monkeypatch, answer, episode_call_images_max=2,
+                                   episode_call_image_bytes=len(SCREEN) * 3)
+    body = h.manager.call("s-1", key, 0, 0, "view_reference", {})["record"]["body"]
+    assert body["images"] == [SCREEN, SCREEN] and not body["truncated"]
+    assert "<image 3 omitted: over the per-call image limit>" in body["output"]
+    assert h.verify("s-1", require_graded=False).reasons == (Reason.NO_FINAL,)
+    record = h.manager.store.records("s-1")[1]
+    assert record_signature_valid(h.machine.private_key.public_key(), record)
+
+
+def test_a_functions_session_records_no_images_as_an_empty_list(tmp_path, monkeypatch):
+    h, key, _ = _functions_session(tmp_path, monkeypatch, {"observation": "ok"})
+    body = h.manager.call("s-1", key, 0, 0, "add_text", {"text": "hi"})["record"]["body"]
+    assert body["images"] == [] and body["output"] == '{"observation": "ok"}'
+    unknown = h.manager.call("s-1", key, 1, 0, "bash", {"command": "ls"})["record"]["body"]
+    assert unknown["exit_code"] == 127 and unknown["images"] == []
+
+
+def test_a_legacy_session_still_records_no_images_key(h):
+    key = h.open()["episode_key"]
+    body = bash(h, key, 0, 0, "echo " + SCREEN[:200])["record"]["body"]
+    assert "images" not in body and body["output"] == SCREEN[:200] + "\n"
+    assert "images" not in h.manager.call("s-1", key, 1, 0, "python", {})["record"]["body"]
+
+
+def test_a_functions_session_keeps_room_for_a_call_full_of_images(tmp_path, monkeypatch):
+    from reliquary_sandbox_service.settings import transcript_reserve_bytes
+
+    h, key, _ = _functions_session(tmp_path, monkeypatch, {"observation": "ok"})
+    episode = h.manager.store.get("s-1")
+    legacy = transcript_reserve_bytes(h.settings.episode_output_cap_bytes)
+    room = h.settings.episode_max_transcript_bytes - legacy
+    episode["transcript_bytes"] = room - 1024  # a legacy session could still call; this one cannot
+    h.manager.store.commit(episode)
+    with pytest.raises(HTTPException) as error:
+        h.manager.call("s-1", key, 0, 0, "add_text", {"text": "hi"})
+    assert closed_with(error, "budget_exhausted")["reason"] == "transcript_bytes"

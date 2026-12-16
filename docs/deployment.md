@@ -169,12 +169,14 @@ An `EPISODE_ENVS` value may instead be `verifiers:<taskset-id>==<version>`: a st
 | `EPISODE_MAX_CALLS` | `512` | Largest call budget accepted |
 | `EPISODE_MAX_CPU_S` | `3600` | Largest CPU budget accepted |
 | `EPISODE_MAX_CALL_TIMEOUT_S` | `600` | Largest per-call timeout accepted |
-| `EPISODE_OUTPUT_CAP_BYTES` | `65536` | Tool output kept per call; beyond it, cut and flagged `truncated` |
+| `EPISODE_OUTPUT_CAP_BYTES` | `65536` | Tool output kept per call; beyond it, cut and flagged `truncated`. In a `reliquary-tools/3` session it caps the text only: images are taken out first |
+| `EPISODE_CALL_IMAGES_MAX` | `8` | `reliquary-tools/3`: images a call record carries apart from its text (at most 8); further ones become `<image k omitted: over the per-call image limit>` |
+| `EPISODE_CALL_IMAGE_BYTES` | `4194304` | `reliquary-tools/3`: data URI characters of a call's images in all; an env answer is read up to this plus `EPISODE_OUTPUT_CAP_BYTES` |
 | `EPISODE_EDIT_MAX_BYTES` | `4194304` | Largest file the `edit` tool rewrites |
 | `EPISODE_GRADER_OUTPUT_BYTES` | `33554432` | Output limit of one grading step; beyond it the state is graded 0.0 |
 | `EPISODE_GRADING_ATTEMPTS` | `2` | Pristine boxes tried before the episode ends `aborted` |
 | `EPISODE_GRADING_CREATE_TIMEOUT_S` | `90` | Bound on a grading box's creation and first CPU reading (at most 120); past it the attempt fails on our side |
-| `EPISODE_MAX_TRANSCRIPT_BYTES` | `8388608` | At most 8 MiB (Catalyst's wire cap). Bytes of the episode's transcript as validators receive it: compact UTF-8 JSON `{"token","records"}`, `ensure_ascii=False`. Every call is recorded; once what is left could not hold one more worst-case call record and the final (`transcript_reserve_bytes(EPISODE_OUTPUT_CAP_BYTES)`, about 0.6 MiB at the default output cap), the episode ends `budget_exhausted` (`transcript_bytes`), so the signed transcript, final included, never passes the cap. The cap must exceed that reserve by 128 KiB (lower `EPISODE_OUTPUT_CAP_BYTES` otherwise) |
+| `EPISODE_MAX_TRANSCRIPT_BYTES` | `8388608` | At most 8 MiB (Catalyst's wire cap). Bytes of the episode's transcript as validators receive it: compact UTF-8 JSON `{"token","records"}`, `ensure_ascii=False`. Every call is recorded; once what is left could not hold one more worst-case call record and the final (`transcript_reserve_bytes(EPISODE_OUTPUT_CAP_BYTES)`, about 0.6 MiB at the default output cap; a `reliquary-tools/3` session adds `EPISODE_CALL_IMAGE_BYTES`), the episode ends `budget_exhausted` (`transcript_bytes`), so the signed transcript, final included, never passes the cap. The cap must exceed the larger reserve by 128 KiB (lower `EPISODE_OUTPUT_CAP_BYTES` or `EPISODE_CALL_IMAGE_BYTES` otherwise) |
 | `EPISODE_RETENTION_DAYS` | `7` | History kept after a token expires; also the longest token validity accepted |
 | `EPISODE_CPU_SOURCE` | `docker` | `docker` (one-shot stats) or `cgroupfs` |
 | `EPISODE_CGROUP_ROOT` | `/sys/fs/cgroup` | Host cgroup v2 root for `cgroupfs` |

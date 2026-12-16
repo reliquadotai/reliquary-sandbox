@@ -15,16 +15,23 @@ Deliberate differences from the verifiers harness, which a miner-side runtime mu
 - a blank or whitespace-only `command` is rejected (exit 2), not executed;
 - `edit` reads and writes raw bytes decoded as UTF-8: CRLF is kept, never translated to LF;
 - any string argument that cannot be encoded as UTF-8 (a lone surrogate) is a bad-arguments error.
+
+A reliquary-tools/3 session runs each function by its route (`run_function`): `exec` (bash/edit as above),
+`step` (its arguments are the action) or `mcp` (an MCP `call_tool` action). A `step`/`mcp` answer's images
+come out of its text (`split_output_images`) and are signed apart; the text cap applies to the text alone.
 """
 
 from __future__ import annotations
 
+import json
 import posixpath
+import re
 import time
 import uuid
 from dataclasses import dataclass
 from typing import Any
 
+from reliquary_sandbox.env_spec import is_data_uri
 from reliquary_sandbox.episode_task import SandboxTask
 
 from ..task_runtime import HelperBudgetTimeout
@@ -73,15 +80,22 @@ def run_tool(boxes: Any, box_id: str, task: SandboxTask, tool: str, arguments: d
              timeout_s: float, output_cap: int, edit_max_bytes: int) -> ToolOutcome:
     if tool not in task.tools:
         return _error(f"error: unknown tool {tool!r}", 127)
-    if tool == "step":
-        from reliquary_sandbox_verifiers.customer_openenv import step_command
+    if tool != "step":
+        return _exec(boxes, box_id, task, tool, arguments, timeout_s=timeout_s, output_cap=output_cap,
+                     edit_max_bytes=edit_max_bytes)
+    from reliquary_sandbox_verifiers.customer_openenv import step_command
 
-        if not isinstance(arguments, dict):
-            return _error("error: arguments must be an object")
-        result = boxes.bash(box_id, uuid.uuid4().hex, step_command(arguments), timeout_s=timeout_s,
-                            output_limit=output_cap, env={}, workdir=task.workdir, user=task.user)
-        output, truncated = assemble_output(result.stdout, result.stderr, output_cap, result.truncated)
-        return ToolOutcome(output, result.exit_code, truncated, result.timed_out)
+    if not isinstance(arguments, dict):
+        return _error("error: arguments must be an object")
+    result = boxes.bash(box_id, uuid.uuid4().hex, step_command(arguments), timeout_s=timeout_s,
+                        output_limit=output_cap, env={}, workdir=task.workdir, user=task.user)
+    output, truncated = assemble_output(result.stdout, result.stderr, output_cap, result.truncated)
+    return ToolOutcome(output, result.exit_code, truncated, result.timed_out)
+
+
+def _exec(boxes: Any, box_id: str, task: SandboxTask, tool: str, arguments: dict[str, Any], *,
+          timeout_s: float, output_cap: int, edit_max_bytes: int) -> ToolOutcome:
+    """`bash` or `edit` in the box; any other name is an unknown tool."""
     if tool == "bash":
         problem = _strings(arguments, ("command",))
         if problem:
@@ -93,7 +107,91 @@ def run_tool(boxes: Any, box_id: str, task: SandboxTask, tool: str, arguments: d
                             user=task.user)
         output, truncated = assemble_output(result.stdout, result.stderr, output_cap, result.truncated)
         return ToolOutcome(output, result.exit_code, truncated, result.timed_out)
-    return _edit(boxes, box_id, task, arguments, edit_max_bytes, timeout_s)
+    if tool == "edit":
+        return _edit(boxes, box_id, task, arguments, edit_max_bytes, timeout_s)
+    return _error(f"error: unknown tool {tool!r}", 127)
+
+
+# -- reliquary-tools/3 ------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class FunctionOutcome:
+    output: str
+    images: tuple[str, ...]
+    """Data URIs (png, jpeg, webp, gif), signed apart from `output`."""
+    exit_code: int
+    truncated: bool
+    timed_out: bool
+
+
+OVER_LIMIT = "<image {} omitted: over the per-call image limit>"
+OTHER_FORMAT = "<image omitted: not a png, jpeg, webp or gif image>"
+_IMAGE_STRING = re.compile(r"data:image/[^;,]*;base64,")
+_MCP_IMAGE_KEYS = frozenset({"type", "data", "mimeType", "annotations", "_meta"})
+_WHITESPACE = re.compile(r"\s+")
+
+
+def _image_of(node: Any) -> str | None:
+    """The node's image as a data URI; "" for an image in a format a record cannot hold; None when not
+    an image (a data URI string, `{"type": "image", "data", "mime"}` or MCP ImageContent)."""
+    if isinstance(node, str):
+        if not _IMAGE_STRING.match(node):
+            return None
+        uri = _WHITESPACE.sub("", node)
+    elif isinstance(node, dict) and node.get("type") == "image" and isinstance(node.get("data"), str):
+        if set(node) <= {"type", "data", "mime"}:
+            mime = node.get("mime", "image/png")
+        elif set(node) <= _MCP_IMAGE_KEYS and isinstance(node.get("mimeType"), str):
+            mime = node["mimeType"]
+        else:
+            return None
+        uri = f"data:{mime};base64,{_WHITESPACE.sub('', node['data'])}"
+    else:
+        return None
+    return uri if is_data_uri(uri) else ""
+
+
+def split_output_images(text: str, *, images_max: int, image_bytes: int) -> tuple[str, list[str]]:
+    """JSON text with each image replaced by `<image k>` (k from 1, in a canonical walk: object keys
+    sorted, list items in order) and those images as data URIs. From the first image past `images_max`
+    or past `image_bytes` (data URI characters, cumulated), every further one is dropped for
+    OVER_LIMIT; an image in another format is dropped for OTHER_FORMAT. Text that is not JSON, or holds
+    no image, comes back as it is (`reliquary_harness.images.split_images(mcp=True)`, with budgets)."""
+    images: list[str] = []
+    met = over = used = 0
+
+    def walk(node: Any) -> Any:
+        nonlocal met, over, used
+        uri = _image_of(node)
+        if uri is None:
+            if isinstance(node, dict):
+                return {key: walk(node[key]) for key in sorted(node)}
+            if isinstance(node, list):
+                return [walk(item) for item in node]
+            return node
+        met += 1
+        if not uri:
+            return OTHER_FORMAT
+        if not over and len(images) < images_max and used + len(uri) <= image_bytes:
+            images.append(uri)
+            used += len(uri)
+            return f"<image {len(images)}>"
+        over += 1  # and every image after it
+        return OVER_LIMIT.format(len(images) + over)
+
+    try:
+        replaced = walk(json.loads(text))
+        if not met:
+            return text, []
+        out = json.dumps(replaced, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        try:
+            out.encode("utf-8")
+        except UnicodeEncodeError:  # a lone surrogate escaped in the answer: keep it escaped
+            out = json.dumps(replaced, sort_keys=True, separators=(",", ":"))
+    except (ValueError, RecursionError):
+        return text, []
+    return out, images
 
 
 class _OutOfTime(Exception):
@@ -168,3 +266,32 @@ def _edit_within(boxes: Any, box_id: str, task: SandboxTask, arguments: dict[str
     except OSError as exc:  # ENOSPC: the disk is the agent's own quota
         return _error(f"error: could not write {path}: {exc.strerror or exc}", 1)
     return ToolOutcome(f"Edited {path}", 0, False, False)
+
+
+def _cut(text: str, cap: int) -> tuple[str, bool]:
+    data = text.encode("utf-8")
+    return (text, False) if len(data) <= cap else (data[:cap].decode("utf-8", "replace"), True)
+
+
+def run_function(boxes: Any, box_id: str, task: SandboxTask, route: str | None, name: str,
+                 arguments: dict[str, Any], *, timeout_s: float, output_cap: int, image_bytes: int,
+                 images_max: int, edit_max_bytes: int) -> FunctionOutcome:
+    """One call of a reliquary-tools/3 session; `route` is the function's (None: not in the env spec)."""
+    if route == "exec":
+        outcome = _exec(boxes, box_id, task, name, arguments, timeout_s=timeout_s, output_cap=output_cap,
+                        edit_max_bytes=edit_max_bytes)
+        return FunctionOutcome(outcome.output, (), outcome.exit_code, outcome.truncated, outcome.timed_out)
+    if route not in ("step", "mcp"):
+        return FunctionOutcome(f"error: unknown tool {name!r}", (), 127, False, False)
+    if not isinstance(arguments, dict):
+        return FunctionOutcome("error: arguments must be an object", (), 2, False, False)
+    from reliquary_sandbox_verifiers.customer_openenv import step_command
+
+    action = arguments if route == "step" else {"type": "call_tool", "tool_name": name, "arguments": arguments}
+    limit = output_cap + image_bytes  # the images come out of the text before the text cap
+    result = boxes.bash(box_id, uuid.uuid4().hex, step_command(action), timeout_s=timeout_s,
+                        output_limit=limit, env={}, workdir=task.workdir, user=task.user)
+    raw, cut_in_box = assemble_output(result.stdout, result.stderr, limit, result.truncated)
+    text, images = split_output_images(raw, images_max=images_max, image_bytes=image_bytes)
+    output, cut = _cut(text, output_cap)
+    return FunctionOutcome(output, tuple(images), result.exit_code, cut_in_box or cut, result.timed_out)

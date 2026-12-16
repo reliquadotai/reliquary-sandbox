@@ -228,7 +228,8 @@ async def test_reopening_a_closed_episode_raises_with_its_final(gateway):
 
 
 async def test_the_transcript_cap_ends_the_episode_with_a_signed_final(tmp_path):
-    with fake_gateway(tmp_path, episode_max_transcript_bytes=1024**2) as (gw, _):
+    with fake_gateway(tmp_path, episode_max_transcript_bytes=1024**2,
+                      episode_call_image_bytes=128 * 1024) as (gw, _):
         async with EpisodeClient(gw.url) as client:
             episode = await client.open(token_for(gw, max_calls=32))
             results = []

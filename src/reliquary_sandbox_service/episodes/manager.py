@@ -78,7 +78,7 @@ from .store import (
     dump_record,
     transcript_frame_bytes,
 )
-from .tools import run_tool
+from .tools import run_function, run_tool
 
 _log = logging.getLogger(__name__)
 
@@ -371,7 +371,13 @@ class EpisodeManager:
     def _over_transcript(self, episode: dict[str, Any]) -> bool:
         """Whether one more worst-case call and the final might not fit the cap any more
         (`transcript_bytes` counts the transcript as validators receive it)."""
-        reserve = transcript_reserve_bytes(self.settings.episode_output_cap_bytes)
+        settings = self.settings
+        if "function_routes" in episode:  # a reliquary-tools/3 call may also carry its images
+            reserve = transcript_reserve_bytes(settings.episode_output_cap_bytes,
+                                               settings.episode_call_image_bytes,
+                                               settings.episode_call_images_max)
+        else:
+            reserve = transcript_reserve_bytes(settings.episode_output_cap_bytes)
         return (episode.get("transcript_bytes", 0) + reserve
                 > self.settings.episode_max_transcript_bytes)
 
@@ -799,9 +805,18 @@ class EpisodeManager:
         started = time.monotonic()
         try:
             task = self._task(episode)
-            outcome = run_tool(self.boxes, episode["box_id"], task, tool, arguments,
-                               timeout_s=timeout, output_cap=self.settings.episode_output_cap_bytes,
-                               edit_max_bytes=self.settings.episode_edit_max_bytes)
+            settings = self.settings
+            if "function_routes" in episode:  # reliquary-tools/3: run by the function's route
+                outcome = run_function(
+                    self.boxes, episode["box_id"], task, episode["function_routes"].get(tool), tool,
+                    arguments, timeout_s=timeout, output_cap=settings.episode_output_cap_bytes,
+                    image_bytes=settings.episode_call_image_bytes,
+                    images_max=settings.episode_call_images_max,
+                    edit_max_bytes=settings.episode_edit_max_bytes)
+            else:
+                outcome = run_tool(self.boxes, episode["box_id"], task, tool, arguments,
+                                   timeout_s=timeout, output_cap=settings.episode_output_cap_bytes,
+                                   edit_max_bytes=settings.episode_edit_max_bytes)
             cpu_ms = self._charge_cpu(episode)
         except BoxFault as exc:  # before InfraFault: both are RuntimeOperationErrors
             _log.info("episode %s: the agent's box failed: %s", episode_id, exc)
@@ -842,7 +857,9 @@ class EpisodeManager:
                         arguments=arguments, output=outcome.output, exit_code=outcome.exit_code,
                         truncated=outcome.truncated, timed_out=outcome.timed_out, cpu_ms=cpu_ms,
                         wall_ms=int((time.monotonic() - started) * 1000), at=self._at(episode),
-                        prev=episode["head"])
+                        prev=episode["head"],
+                        # only a reliquary-tools/3 record has `images` (a legacy one keeps its keys)
+                        images=tuple(outcome.images) if "function_routes" in episode else None)
         record = self._sign(body)
         size = len(dump_record(record).encode("utf-8")) + 1  # and its separating comma
         updated = {**episode, "next_i": episode["next_i"] + 1, "head": chain_hash(body),
