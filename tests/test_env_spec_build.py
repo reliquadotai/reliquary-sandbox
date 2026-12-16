@@ -92,3 +92,63 @@ def test_a_customer_task_whose_spec_build_fails_still_serves_the_legacy_tools(tm
         task = customer.sandbox_task("acct/tb3@" + "a" * 64, 0)
     assert task.env_spec is None and task.tools == ("bash", "edit")
     assert "RecursionError" in caplog.text
+
+
+# -- control tools: the version's record names them; the default list otherwise ------------------------------------
+
+def _openenv_version(root, record_extra, mcp_tools):
+    import hashlib
+    import json
+
+    sha = "a" * 64
+    body = {k: v for k, v in openenv(mcp_tools=mcp_tools,
+                                     image="registry.reliqua.ai/envs/dw@sha256:" + "e" * 64).items()
+            if k != "content_sha256"}
+    canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    line = {**body, "content_sha256": hashlib.sha256(canonical).hexdigest()}
+    folder = root / "acct" / "dw" / sha
+    folder.mkdir(parents=True)
+    tasks = json.dumps(line, sort_keys=True).encode() + b"\n"
+    (folder / "tasks.jsonl").write_bytes(tasks)
+    record = {"env_id": f"customer:acct/dw@{sha}", "account": "acct", "name": "dw", "sha256": sha,
+              "status": "qualified", "kind": "agentic", "format": "openenv",
+              "prompt_set": {"count": 1, "sha256": hashlib.sha256(tasks).hexdigest()}, **record_extra}
+    (folder / "record.json").write_text(json.dumps(record))
+    return f"acct/dw@{sha}"
+
+
+def _tool(name):
+    return {"name": name, "description": "", "inputSchema": {"type": "object", "properties": {}}}
+
+
+def test_a_designworld_version_offers_no_start_task(tmp_path, monkeypatch):
+    from reliquary_sandbox.control_tools import DEFAULT_CONTROL_TOOLS
+    from reliquary_sandbox_verifiers import customer
+
+    version = _openenv_version(tmp_path, {}, [_tool("start_task"), _tool("get_task"), *MCP_TOOLS])
+    monkeypatch.setenv("RELIQUARY_SANDBOX_EPISODE_CUSTOMER_DIR", str(tmp_path))
+    task = customer.sandbox_task(version, 0)
+    assert [f["name"] for f in task.env_spec["functions"]] == ["get_task", "view_reference", "add_text"]
+    assert "start_task" not in task.function_routes
+    assert task.control_tools == DEFAULT_CONTROL_TOOLS and task.tools == ("step",)
+
+
+def test_a_version_declaring_control_tools_has_those_dropped_and_refused(tmp_path, monkeypatch):
+    from reliquary_sandbox_verifiers import customer
+
+    version = _openenv_version(tmp_path, {"control_tools": ["switch_level"]},
+                               [_tool("switch_level"), _tool("start_task"), *MCP_TOOLS])
+    monkeypatch.setenv("RELIQUARY_SANDBOX_EPISODE_CUSTOMER_DIR", str(tmp_path))
+    task = customer.sandbox_task(version, 0)
+    assert sorted(task.function_routes) == ["add_text", "start_task", "view_reference"]
+    assert task.control_tools == ("switch_level",)
+
+
+def test_a_record_with_bad_control_tools_is_refused(tmp_path, monkeypatch):
+    from reliquary_sandbox_verifiers import customer
+    from reliquary_sandbox_verifiers.declaration import TaskDeclarationError
+
+    version = _openenv_version(tmp_path, {"control_tools": "start_task"}, MCP_TOOLS)
+    monkeypatch.setenv("RELIQUARY_SANDBOX_EPISODE_CUSTOMER_DIR", str(tmp_path))
+    with pytest.raises(TaskDeclarationError, match="control_tools"):
+        customer.sandbox_task(version, 0)

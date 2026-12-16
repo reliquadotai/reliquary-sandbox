@@ -382,3 +382,52 @@ def test_scrubbing_box_controlled_text_stays_linear(unit):
     done = subprocess.run([sys.executable, "-c", _SCRUB_TIMED, unit], capture_output=True, text=True,
                           timeout=30, check=True)
     assert float(done.stdout) < 2
+
+
+# -- control tools: a call that would switch the episode's task never reaches the env ------------------------------
+
+def _step_task(**fields):
+    import dataclasses
+
+    return dataclasses.replace(sandbox_task("train", 0), tools=("step",), **fields)
+
+
+def _legacy_step(boxes, task, action):
+    return run_tool(boxes, "s-1", task, "step", action, timeout_s=5, output_cap=1024, edit_max_bytes=1024)
+
+
+def test_a_legacy_step_calling_start_task_is_refused_before_the_env():
+    boxes = _StepBoxes(b'{"observation":{}}\n')
+    action = {"type": "call_tool", "tool_name": "start_task", "arguments": {"split": "rl"}}
+    outcome = _legacy_step(boxes, _step_task(), action)
+    assert outcome == tools_module.ToolOutcome("error: 'start_task' is a control tool: it is never run", 127,
+                                               False, False)
+    assert boxes.seen == []
+    assert _legacy_step(boxes, _step_task(), {"type": "call_tool", "tool_name": "view_canvas",
+                                              "arguments": {}}).exit_code == 0
+    assert len(boxes.seen) == 1
+
+
+def test_a_version_declaring_its_control_tools_refuses_those():
+    boxes = _StepBoxes(b'{"observation":{}}\n')
+    task = _step_task(control_tools=("switch_level",))
+    assert _legacy_step(boxes, task, {"type": "call_tool", "tool_name": "switch_level",
+                                      "arguments": {}}).exit_code == 127
+    assert boxes.seen == []
+    assert _legacy_step(boxes, task, {"type": "call_tool", "tool_name": "start_task",
+                                      "arguments": {}}).exit_code == 0
+
+
+def test_a_functions_step_calling_a_control_tool_is_refused_too():
+    boxes = _StepBoxes(b'{"observation":{}}\n')
+    outcome = function(boxes, "step", "step", {"type": "call_tool", "tool_name": "reset_task", "arguments": {}})
+    assert (outcome.exit_code, outcome.images) == (127, ()) and "control tool" in outcome.output
+    assert boxes.seen == []
+
+
+def test_a_functions_call_to_a_control_tool_is_an_unknown_tool():
+    # Not offered in the env spec, so it has no route.
+    boxes = _StepBoxes(b'{"observation":{}}\n')
+    outcome = function(boxes, None, "start_task", {"split": "rl"})
+    assert outcome.exit_code == 127 and outcome.output == "error: unknown tool 'start_task'"
+    assert boxes.seen == []

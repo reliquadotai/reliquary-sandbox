@@ -17,7 +17,9 @@ Deliberate differences from the verifiers harness, which a miner-side runtime mu
 - any string argument that cannot be encoded as UTF-8 (a lone surrogate) is a bad-arguments error.
 
 A reliquary-tools/3 session runs each function by its route (`run_function`): `exec` (bash/edit as above),
-`step` (its arguments are the action) or `mcp` (an MCP `call_tool` action). A `step`/`mcp` answer's images
+`step` (its arguments are the action) or `mcp` (an MCP `call_tool` action). A `step` action calling one of the
+task's control tools (`SandboxTask.control_tools`, e.g. `start_task`) is refused, exit 127, before it reaches the
+env, in every tools version; under /3 a control tool is not in the env spec, so it is an unknown tool. A `step`/`mcp` answer's images
 come out of its text (`split_output_images`) and are signed apart; the text cap applies to the text alone.
 """
 
@@ -31,6 +33,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Any
 
+from reliquary_sandbox.control_tools import DEFAULT_CONTROL_TOOLS, control_call
 from reliquary_sandbox.env_spec import is_data_uri
 from reliquary_sandbox.episode_task import SandboxTask
 
@@ -60,6 +63,12 @@ def _error(message: str, exit_code: int = 2) -> ToolOutcome:
     return ToolOutcome(message, exit_code, False, False)
 
 
+def _control_refusal(task: SandboxTask, action: Any) -> str | None:
+    """The signed error for a `step` action that calls a control tool (it would switch the graded task)."""
+    name = control_call(action, getattr(task, "control_tools", DEFAULT_CONTROL_TOOLS))
+    return None if name is None else f"error: {name!r} is a control tool: it is never run"
+
+
 def _strings(arguments: dict[str, Any], names: tuple[str, ...]) -> str | None:
     if not isinstance(arguments, dict):
         return "error: arguments must be an object"
@@ -87,6 +96,9 @@ def run_tool(boxes: Any, box_id: str, task: SandboxTask, tool: str, arguments: d
 
     if not isinstance(arguments, dict):
         return _error("error: arguments must be an object")
+    refusal = _control_refusal(task, arguments)
+    if refusal is not None:
+        return _error(refusal, 127)
     result = boxes.bash(box_id, uuid.uuid4().hex, step_command(arguments), timeout_s=timeout_s,
                         output_limit=output_cap, env={}, workdir=task.workdir, user=task.user)
     output, truncated = assemble_output(result.stdout, result.stderr, output_cap, result.truncated)
@@ -308,6 +320,9 @@ def run_function(boxes: Any, box_id: str, task: SandboxTask, route: str | None, 
     from reliquary_sandbox_verifiers.customer_openenv import step_command
 
     action = arguments if route == "step" else {"type": "call_tool", "tool_name": name, "arguments": arguments}
+    refusal = _control_refusal(task, action)
+    if refusal is not None:
+        return FunctionOutcome(refusal, (), 127, False, False)
     limit = output_cap + image_bytes  # the images come out of the text before the text cap
     result = boxes.bash(box_id, uuid.uuid4().hex, step_command(action), timeout_s=timeout_s,
                         output_limit=limit, env={}, workdir=task.workdir, user=task.user)

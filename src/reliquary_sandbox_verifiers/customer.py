@@ -253,6 +253,7 @@ def sandbox_task(split: str, index: int) -> SandboxTask:
     """The `episode_envs` factory: task `index` of the customer version named by `split`."""
     try:
         image, tasks = _versions().load(split)
+        control_tools = _versions().control_tools(split)
     except CustomerVersionError as exc:
         raise TaskDeclarationError(str(exc)) from None
     if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(tasks):
@@ -267,15 +268,17 @@ def sandbox_task(split: str, index: int) -> SandboxTask:
         task = task_from_harbor(tasks[index])
     else:
         task = task_from_declaration(tasks[index], image=image)
+    if control_tools is not None:
+        task = dataclasses.replace(task, control_tools=control_tools)
     return _with_env_spec(task, tasks[index], f"{split}[{index}]")
 
 
 def _with_env_spec(task: SandboxTask, declared: dict, where: str) -> SandboxTask:
-    """`task` with the env spec a reliquary-tools/3 session signs; unchanged when it has none
-    (never raises: the client's build bounds and catches its customer input)."""
+    """`task` with the env spec a reliquary-tools/3 session signs, without the task's control tools; unchanged
+    when it has none (never raises: the client's build bounds and catches its customer input)."""
     from reliquary_sandbox.env_spec_build import build_env_spec_explained
 
-    built, reason = build_env_spec_explained(declared, tools=task.tools)
+    built, reason = build_env_spec_explained(declared, tools=task.tools, control_tools=task.control_tools)
     if built is None:
         _log.warning("customer task %s has no env spec (reliquary-tools/3 refused): %s", where, reason)
         return task

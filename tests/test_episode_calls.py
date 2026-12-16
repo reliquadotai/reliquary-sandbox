@@ -629,3 +629,45 @@ def test_a_functions_session_keeps_room_for_a_call_full_of_images(tmp_path, monk
     with pytest.raises(HTTPException) as error:
         h.manager.call("s-1", key, 0, 0, "add_text", {"text": "hi"})
     assert closed_with(error, "budget_exhausted")["reason"] == "transcript_bytes"
+
+
+# -- control tools ------------------------------------------------------------------------------------------------
+
+def test_a_legacy_step_calling_start_task_is_a_signed_refusal(tmp_path, monkeypatch):
+    import dataclasses
+
+    import fake_episode_env
+
+    original = fake_episode_env.sandbox_task
+    monkeypatch.setattr(fake_episode_env, "sandbox_task", lambda split, index: dataclasses.replace(
+        original(split, index), tools=("step",)))
+    h = build(tmp_path)
+    ran = []
+    plain = h.boxes.bash
+
+    def bash(box_id, call_id, command, **kwargs):
+        ran.append(command)
+        return plain(box_id, call_id, command, **kwargs)
+
+    monkeypatch.setattr(h.boxes, "bash", bash)
+    key = h.open()["episode_key"]
+    action = {"type": "call_tool", "tool_name": "start_task", "arguments": {"split": "rl"}}
+    body = h.manager.call("s-1", key, 0, 0, "step", action)["record"]["body"]
+    assert body["exit_code"] == 127 and body["tool"] == "step" and "control tool" in body["output"]
+    assert ran == []
+    assert record_signature_valid(h.machine.private_key.public_key(), h.manager.store.records("s-1")[1])
+    assert h.verify("s-1", require_graded=False).reasons == (Reason.NO_FINAL,)
+
+
+def test_a_functions_session_never_offers_nor_runs_start_task(tmp_path, monkeypatch):
+    import test_env_spec_build
+
+    tools = [{"name": "start_task", "description": "", "inputSchema": {"type": "object", "properties": {}}},
+             *test_env_spec_build.MCP_TOOLS]
+    monkeypatch.setattr(test_env_spec_build, "MCP_TOOLS", tools)
+    h, key, seen = _functions_session(tmp_path, monkeypatch, {"observation": "ok"})
+    record0 = h.manager.store.records("s-1")[0]["body"]
+    assert "start_task" not in [f["name"] for f in record0["env_spec"]["functions"]]
+    body = h.manager.call("s-1", key, 0, 0, "start_task", {"split": "rl"})["record"]["body"]
+    assert body["exit_code"] == 127 and body["output"] == "error: unknown tool 'start_task'"
+    assert seen == []
