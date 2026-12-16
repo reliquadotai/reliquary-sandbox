@@ -313,3 +313,10 @@ def test_the_transcript_cap_is_reported_for_validators():
     from reliquary_sandbox.attest.verify import HEARTBEAT_CAPS
 
     assert "max_transcript_bytes" in HEARTBEAT_CAPS
+
+
+def test_capacity_report_lists_the_tools_versions_served(tmp_path):
+    from reliquary_sandbox_service.episodes.tools import TOOLS_VERSIONS
+
+    document = fresh(build(tmp_path))["document"]
+    assert document["tools_versions"] == list(TOOLS_VERSIONS)

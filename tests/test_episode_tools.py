@@ -195,3 +195,7 @@ def test_a_helper_cut_by_the_call_budget_is_a_timed_out_edit(box, monkeypatch, m
     monkeypatch.setattr(box, method, out_of_time)
     outcome = edit_with(box, 5)
     assert outcome.timed_out and outcome.exit_code == -1
+
+
+def test_the_machine_serves_the_three_tools_versions():
+    assert tools_module.TOOLS_VERSIONS == ("reliquary-tools/1", "reliquary-tools/2", "reliquary-tools/3")

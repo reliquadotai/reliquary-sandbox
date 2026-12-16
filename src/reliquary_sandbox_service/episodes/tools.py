@@ -30,6 +30,8 @@ from reliquary_sandbox.episode_task import SandboxTask
 from ..task_runtime import HelperBudgetTimeout
 
 TOOLS_VERSION = "reliquary-tools/1"
+TOOLS_VERSIONS = ("reliquary-tools/1", "reliquary-tools/2", "reliquary-tools/3")
+"""Every tools version this machine opens a session with (`TOOLS_VERSION` is the base one)."""
 EDIT_MIN_TIME_S = 2.0
 """An edit with less time than this left is a timed-out call, run nothing."""
 
