@@ -1,7 +1,7 @@
 """The customer env versions a gateway serves: the frozen files of each, written by the subnet's qualification.
 
 `<root>/<account>/<name>/<sha256>/record.json` (the version's record: status, kind, `image_digest`, `prompt_set`
-with the sha256 of `tasks.jsonl`) and `tasks.jsonl` (one task declaration per line). Standard library only: the
+with the sha256 of `tasks.jsonl`, optional `control_tools`) and `tasks.jsonl` (one task declaration per line). Standard library only: the
 service approves the versions' images (`approved_images`) without the verifiers extra; the serving entry is
 `reliquary_sandbox_verifiers.customer`.
 """
@@ -15,6 +15,8 @@ import re
 import threading
 import time
 from pathlib import Path
+
+from reliquary_sandbox.control_tools import check_control_tools
 
 CUSTOMER_IMAGE_PREFIX = "registry.reliqua.ai/customer-envs/"
 # A Harbor version (record `format: "harbor"`) names one image per task: the task's own environment, mirrored or
@@ -41,6 +43,7 @@ class CustomerVersions:
         self.root = Path(root)
         self._lock = threading.Lock()
         self._loaded: dict[str, tuple[str, list[dict]]] = {}
+        self._control: dict[str, tuple[str, ...] | None] = {}
 
     def _dir(self, version: str) -> Path:
         match = VERSION.fullmatch(version)
@@ -98,13 +101,24 @@ class CustomerVersions:
                 "sha256"):
             raise CustomerVersionError(f"customer version {version}: tasks.jsonl is not the qualified one")
         image = self._image(record)
+        try:
+            control = check_control_tools(record.get("control_tools"))
+        except ValueError as exc:
+            raise CustomerVersionError(f"customer version {version}: {exc}") from None
         tasks = [json.loads(line) for line in body.splitlines() if line.strip()]
         if image is None:
             for declared in tasks:
                 self.task_image(declared)
         with self._lock:
             self._loaded[version] = (image, tasks)
+            self._control[version] = control
         return image, tasks
+
+    def control_tools(self, version: str) -> tuple[str, ...] | None:
+        """The control tools the version's record names (None: it names none, the default applies)."""
+        self.load(version)
+        with self._lock:
+            return self._control[version]
 
     def images(self) -> list[str]:
         """The images of every qualified agentic version here (what the machine approves and pulls)."""

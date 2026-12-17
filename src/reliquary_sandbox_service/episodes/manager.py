@@ -52,12 +52,12 @@ from reliquary_sandbox.attest import (
     token_sha256,
     verify_session_token,
 )
-from reliquary_sandbox.attest.records import STATUS_BOX_FAILED
+from reliquary_sandbox.attest.records import FUNCTIONS, STATUS_BOX_FAILED
 from reliquary_sandbox.episode_task import SandboxTask
 from reliquary_sandbox.observation import MAX_ARGUMENT_BYTES, tools_version
 from reliquary_sandbox_service.settings import approved_episode_images
 
-from ..settings import egress_env, transcript_reserve_bytes
+from ..settings import RECORD_OVERHEAD_BYTES, egress_env, serves_tools_v3, transcript_reserve_bytes
 from ..task_runtime import BoxFault, BoxSpec, InfraFault
 from .grader import RETRY_MARGIN_S, Grader, run_step
 from .registry import TaskRegistry, TaskResolutionError, task_fingerprint
@@ -78,7 +78,7 @@ from .store import (
     dump_record,
     transcript_frame_bytes,
 )
-from .tools import run_tool
+from .tools import run_function, run_tool
 
 _log = logging.getLogger(__name__)
 
@@ -208,6 +208,11 @@ class EpisodeManager:
         self._tasks: dict[str, SandboxTask] = {}
         """Resolved tasks of live episodes (resolved again after a restart)."""
         self.secret = load_machine_secret(settings.state_dir)
+        self.serves_tools_v3 = serves_tools_v3(settings)
+        if not self.serves_tools_v3:
+            _log.warning("episode_max_transcript_bytes cannot hold a reliquary-tools/3 call with "
+                         "episode_call_image_bytes of images: serving reliquary-tools/1 and /2 only "
+                         "(raise the cap or lower episode_output_cap_bytes / episode_call_image_bytes)")
         self.host_facts: dict[str, Any] = {}
         """The last successful `boxes.preflight()` (runsc and busybox versions),
         reported in the signed capacity report; set by the factory and readiness."""
@@ -368,11 +373,26 @@ class EpisodeManager:
         last = self.store.last_record(episode_id)
         return last if last is not None and last["body"]["kind"] == "final" else None
 
+    def _reserve(self, functions: bool) -> int:
+        """`transcript_reserve_bytes` for this machine; a reliquary-tools/3 call may also carry images."""
+        settings = self.settings
+        if functions:
+            return transcript_reserve_bytes(settings.episode_output_cap_bytes,
+                                            settings.episode_call_image_bytes,
+                                            settings.episode_call_images_max)
+        return transcript_reserve_bytes(settings.episode_output_cap_bytes)
+
     def _over_transcript(self, episode: dict[str, Any]) -> bool:
         """Whether one more worst-case call and the final might not fit the cap any more
         (`transcript_bytes` counts the transcript as validators receive it)."""
-        reserve = transcript_reserve_bytes(self.settings.episode_output_cap_bytes)
-        return (episode.get("transcript_bytes", 0) + reserve
+        return (episode.get("transcript_bytes", 0) + self._reserve("function_routes" in episode)
+                > self.settings.episode_max_transcript_bytes)
+
+    def _no_room_for_a_call(self, token: Any, env_spec: dict[str, Any]) -> bool:
+        """Whether a reliquary-tools/3 record 0 carrying `env_spec` would leave the transcript too
+        little for one call (`_over_transcript` would close the episode before its first)."""
+        record0 = len(dump_record(env_spec).encode("utf-8")) + RECORD_OVERHEAD_BYTES
+        return (transcript_frame_bytes(token) + record0 + self._reserve(True)
                 > self.settings.episode_max_transcript_bytes)
 
     def _closed_error(self, episode_id: str, message: str, status_code: int = 409):
@@ -450,6 +470,18 @@ class EpisodeManager:
         if resolved is None:
             raise self._refuse_signed(claims, digest, token, 422, unresolvable, "task_refused")
         task = resolved.task
+        if claims.tools_version is not None and not self.serves_tools_v3:
+            raise self._refuse_signed(claims, digest, token, 422,
+                                      "this machine's transcript cap does not serve the token's tools version",
+                                      "tools_version_unsupported")
+        if claims.tools_version is not None and task.env_spec is None:
+            raise self._refuse_signed(claims, digest, token, 422,
+                                      "the task has no env spec for the token's tools version",
+                                      "tools_version_unsupported")
+        if claims.tools_version is not None and self._no_room_for_a_call(token, task.env_spec):
+            raise self._refuse_signed(claims, digest, token, 422,
+                                      "the task's env spec leaves no room in the transcript for a call",
+                                      "task_refused")
         if task.image != claims.image:
             raise self._refuse_signed(claims, digest, token, 422,
                                       "the token's image is not this task's image", "task_refused")
@@ -509,6 +541,9 @@ class EpisodeManager:
             # Past this an OPENING row whose lock is free has no opener (see `reap`).
             "open_by": now + math.ceil(task.prepare_timeout_s) + PREPARE_SLACK_S,
         }
+        if claims.tools_version is not None:
+            # Which function goes where (exec / step / mcp), for the calls of this reliquary-tools/3 session.
+            episode["function_routes"] = dict(task.function_routes)
         floor = getattr(self.settings, "episode_min_free_disk_bytes", None)
         free = getattr(self.boxes, "disk_free_bytes", None)
         if floor and free is not None and free() < floor:
@@ -590,10 +625,12 @@ class EpisodeManager:
         # Record 0 carries the time preparation ended: the deadline's own reading.
         at = max(prepared, int(episode.get("last_at") or 0))
         episode["last_at"] = at
+        offered = dict(tools_version=tools_version(task.tools), tools=tuple(sorted(set(task.tools))))
+        if claims.tools_version is not None:  # the task's own env spec, signed
+            offered = dict(tools_version=claims.tools_version, tools=(FUNCTIONS,), env_spec=task.env_spec)
         body = OpenBody(i=0, session_id=claims.session_id, machine_id=self.settings.machine_id,
                         token_sha256=episode["token_sha256"], image=claims.image, env=claims.env,
-                        env_package=env_package, tools_version=tools_version(task.tools),
-                        tools=tuple(sorted(set(task.tools))),
+                        env_package=env_package, **offered,
                         setup_output_sha256=sha256_hex(setup_output.encode("utf-8", "replace")),
                         budgets=claims.budgets, at=at)
         record = self._sign(body)
@@ -790,9 +827,18 @@ class EpisodeManager:
         started = time.monotonic()
         try:
             task = self._task(episode)
-            outcome = run_tool(self.boxes, episode["box_id"], task, tool, arguments,
-                               timeout_s=timeout, output_cap=self.settings.episode_output_cap_bytes,
-                               edit_max_bytes=self.settings.episode_edit_max_bytes)
+            settings = self.settings
+            if "function_routes" in episode:  # reliquary-tools/3: run by the function's route
+                outcome = run_function(
+                    self.boxes, episode["box_id"], task, episode["function_routes"].get(tool), tool,
+                    arguments, timeout_s=timeout, output_cap=settings.episode_output_cap_bytes,
+                    image_bytes=settings.episode_call_image_bytes,
+                    images_max=settings.episode_call_images_max,
+                    edit_max_bytes=settings.episode_edit_max_bytes)
+            else:
+                outcome = run_tool(self.boxes, episode["box_id"], task, tool, arguments,
+                                   timeout_s=timeout, output_cap=settings.episode_output_cap_bytes,
+                                   edit_max_bytes=settings.episode_edit_max_bytes)
             cpu_ms = self._charge_cpu(episode)
         except BoxFault as exc:  # before InfraFault: both are RuntimeOperationErrors
             _log.info("episode %s: the agent's box failed: %s", episode_id, exc)
@@ -833,7 +879,9 @@ class EpisodeManager:
                         arguments=arguments, output=outcome.output, exit_code=outcome.exit_code,
                         truncated=outcome.truncated, timed_out=outcome.timed_out, cpu_ms=cpu_ms,
                         wall_ms=int((time.monotonic() - started) * 1000), at=self._at(episode),
-                        prev=episode["head"])
+                        prev=episode["head"],
+                        # only a reliquary-tools/3 record has `images` (a legacy one keeps its keys)
+                        images=tuple(outcome.images) if "function_routes" in episode else None)
         record = self._sign(body)
         size = len(dump_record(record).encode("utf-8")) + 1  # and its separating comma
         updated = {**episode, "next_i": episode["next_i"] + 1, "head": chain_hash(body),

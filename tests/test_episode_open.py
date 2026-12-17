@@ -1,5 +1,7 @@
 import asyncio
+import base64
 import dataclasses
+import json
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -452,3 +454,115 @@ def test_a_machine_secret_owned_by_someone_else_is_refused(tmp_path, monkeypatch
     monkeypatch.setattr(os, "geteuid", lambda: os.stat(tmp_path).st_uid + 1)
     with pytest.raises(RuntimeError, match="owner"):
         load_machine_secret(tmp_path)
+
+
+# -- reliquary-tools/3: a session that signs its env spec -----------------------
+
+
+def _with_env_spec(monkeypatch, with_spec=True):
+    from test_env_spec_build import harbor
+
+    from reliquary_sandbox.env_spec_build import build_env_spec
+
+    original = fake_episode_env.sandbox_task
+    built = build_env_spec(harbor()) if with_spec else None
+    changes = {} if built is None else {"env_spec": built[0], "function_routes": built[1]}
+    monkeypatch.setattr(fake_episode_env, "sandbox_task",
+                        lambda split, index: dataclasses.replace(original(split, index), **changes))
+    return built
+
+
+def test_a_functions_token_opens_with_the_env_spec_in_record_zero(tmp_path, monkeypatch):
+    spec, routes = _with_env_spec(monkeypatch)
+    h = build(tmp_path)
+    opened = h.open(tools_version="reliquary-tools/3")
+    body = opened["record"]["body"]
+    assert body["tools_version"] == "reliquary-tools/3" and body["tools"] == ["functions"]
+    assert body["env_spec"] == spec
+    assert h.manager.store.get("s-1")["function_routes"] == routes
+
+
+def test_a_functions_token_on_a_task_without_env_spec_is_refused_signed(tmp_path, monkeypatch):
+    _with_env_spec(monkeypatch, with_spec=False)
+    h = build(tmp_path)
+    token = h.token(tools_version="reliquary-tools/3")
+    with pytest.raises(HTTPException) as refused:
+        h.manager.open(token)
+    assert refused.value.status_code == 422
+    receipt = base64.b64decode(refused.value.headers[OPEN_REFUSAL_HEADER])
+    assert json.loads(receipt)["document"]["reason"] == "tools_version_unsupported"
+    assert h.boxes.specs == {}  # no box was started
+    assert h.manager.store.get("s-1")["status"] == CLOSED
+
+
+def test_a_token_without_tools_version_opens_as_before(tmp_path, monkeypatch):
+    _with_env_spec(monkeypatch)  # the task has a spec, the token does not ask for it
+    h = build(tmp_path)
+    body = h.open()["record"]["body"]
+    assert "env_spec" not in body and body["tools"] == ["bash", "edit"]
+    assert body["tools_version"] == TOOLS_VERSION
+
+
+def test_a_functions_token_whose_env_spec_leaves_no_room_for_a_call_is_refused_signed(tmp_path, monkeypatch):
+    spec, routes = _with_env_spec(monkeypatch)
+    big = {**spec, "functions": [{**spec["functions"][0], "description": "d" * (3 * 1024**2 + 512 * 1024)},
+                                 *spec["functions"][1:]]}
+    original = fake_episode_env.sandbox_task
+    monkeypatch.setattr(fake_episode_env, "sandbox_task",
+                        lambda split, index: dataclasses.replace(original(split, index), env_spec=big))
+    h = build(tmp_path)
+    token = h.token(tools_version="reliquary-tools/3")
+    with pytest.raises(HTTPException) as refused:
+        h.manager.open(token)
+    assert refused.value.status_code == 422
+    receipt = base64.b64decode(refused.value.headers[OPEN_REFUSAL_HEADER])
+    assert json.loads(receipt)["document"]["reason"] == "task_refused"
+    assert h.boxes.specs == {}
+    # The same spec without a tools/3 token opens as a legacy session (its spec is not signed).
+    assert h.open("s-2")["record"]["body"]["tools"] == ["bash", "edit"]
+
+
+def test_a_functions_token_with_room_for_a_call_opens(tmp_path, monkeypatch):
+    spec, routes = _with_env_spec(monkeypatch)
+    big = {**spec, "functions": [{**spec["functions"][0], "description": "d" * (2 * 1024**2)},
+                                 *spec["functions"][1:]]}
+    original = fake_episode_env.sandbox_task
+    monkeypatch.setattr(fake_episode_env, "sandbox_task",
+                        lambda split, index: dataclasses.replace(original(split, index), env_spec=big))
+    h = build(tmp_path)
+    key = h.open(tools_version="reliquary-tools/3")["episode_key"]
+    body = h.manager.call("s-1", key, 0, 0, "bash", {"command": "echo hi"})["record"]["body"]
+    assert body["output"] == "hi\n"
+
+
+def _short_cap():
+    from reliquary_sandbox_service.settings import transcript_reserve_bytes
+
+    return {"episode_max_transcript_bytes": transcript_reserve_bytes(65536) + 512 * 1024}
+
+
+def test_a_machine_without_room_for_tools_v3_refuses_a_functions_token_signed(tmp_path, monkeypatch):
+    _with_env_spec(monkeypatch)
+    h = build(tmp_path, **_short_cap())
+    token = h.token(tools_version="reliquary-tools/3")
+    with pytest.raises(HTTPException) as refused:
+        h.manager.open(token)
+    assert refused.value.status_code == 422
+    receipt = base64.b64decode(refused.value.headers[OPEN_REFUSAL_HEADER])
+    assert json.loads(receipt)["document"]["reason"] == "tools_version_unsupported"
+    assert h.boxes.specs == {}
+    assert h.open("s-2")["record"]["body"]["tools"] == ["bash", "edit"]  # legacy unchanged
+
+
+def test_a_machine_without_room_for_tools_v3_warns_once_at_start(tmp_path, caplog):
+    import logging
+
+    with caplog.at_level(logging.WARNING, logger="reliquary_sandbox_service.episodes.manager"):
+        build(tmp_path, **_short_cap())
+    warned = [r for r in caplog.records if "reliquary-tools/3" in r.getMessage()]
+    assert len(warned) == 1
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="reliquary_sandbox_service.episodes.manager"):
+        (tmp_path / "full").mkdir()
+        build(tmp_path / "full")
+    assert not [r for r in caplog.records if "reliquary-tools/3" in r.getMessage()]

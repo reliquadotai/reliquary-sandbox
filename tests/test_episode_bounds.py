@@ -107,7 +107,7 @@ def test_the_counted_bytes_are_the_compact_transcript_after_every_call(tmp_path)
 
 def test_the_transcript_cap_ends_the_episode_while_the_final_still_fits(tmp_path):
     cap = 1024**2
-    h = build(tmp_path, episode_max_transcript_bytes=cap)
+    h = build(tmp_path, episode_max_transcript_bytes=cap, episode_call_image_bytes=128 * 1024)
     key = h.manager.open(h.token(budgets=budgets(max_calls=64)))["episode_key"]
     k = 0
     while True:

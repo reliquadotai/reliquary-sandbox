@@ -7,6 +7,7 @@ from typing import Any, Literal
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from reliquary_sandbox.attest.records import MAX_CALL_IMAGES
 from reliquary_sandbox.episode_task import (
     EGRESS_PROFILE,
     IMAGE_DIGEST,
@@ -26,15 +27,29 @@ FINAL_FACTS_BYTES = 64 * 1024
 """The grader's canonical facts cap (grader.MAX_FACTS_BYTES)."""
 
 
-def transcript_reserve_bytes(output_cap_bytes: int) -> int:
+def transcript_reserve_bytes(output_cap_bytes: int, image_bytes: int = 0, images_max: int = 0) -> int:
     """The most one more call record plus the final record can add to a transcript: a
     bash output of `output_cap_bytes` raw bytes serialises to at most 6x (a control byte
     becomes `\\u00XX`; an invalid byte, U+FFFD, is 3); an edit output repeats its path
     (at most the argument limit); the arguments are at most MAX_ARGUMENT_BYTES canonical,
-    which is how they serialise here too."""
+    which is how they serialise here too. A reliquary-tools/3 call also carries up to
+    `images_max` images of `image_bytes` data URI characters in all (ASCII, each quoted and
+    comma-separated); a legacy session passes neither."""
     output = max(6 * output_cap_bytes, MAX_ARGUMENT_BYTES + 1024)
-    call = output + MAX_ARGUMENT_BYTES + RECORD_OVERHEAD_BYTES
+    call = output + MAX_ARGUMENT_BYTES + RECORD_OVERHEAD_BYTES + image_bytes + 3 * images_max
     return call + FINAL_FACTS_BYTES + RECORD_OVERHEAD_BYTES
+
+
+TRANSCRIPT_ROOM_BYTES = 128 * 1024
+"""What the cap must leave past the reserve (`validate_transcript_room`)."""
+
+
+def serves_tools_v3(settings: Any) -> bool:
+    """Whether the transcript cap holds a reliquary-tools/3 call full of images and the final
+    with room to spare; when not, the machine serves only the legacy tools versions."""
+    return (settings.episode_max_transcript_bytes - transcript_reserve_bytes(
+        settings.episode_output_cap_bytes, settings.episode_call_image_bytes,
+        settings.episode_call_images_max) >= TRANSCRIPT_ROOM_BYTES)
 
 
 def _http_url(value: str, name: str, allow_path: bool) -> str:
@@ -145,6 +160,10 @@ class Settings(BaseSettings):
     # The argument size limit is not a setting: it is reliquary_sandbox.observation's
     # MAX_ARGUMENT_BYTES, shared with the miners' and validators' renderer.
     episode_edit_max_bytes: int = Field(default=4 * 1024**2, ge=1024, le=64 * 1024**2)
+    # A reliquary-tools/3 call's images, signed apart from its text (which alone has the
+    # output cap): at most this many, of at most this many data URI characters in all.
+    episode_call_images_max: int = Field(default=8, ge=0, le=MAX_CALL_IMAGES)
+    episode_call_image_bytes: int = Field(default=4 * 1024**2, ge=0, le=MAX_TRANSCRIPT_BYTES)
     episode_grader_output_bytes: int = Field(default=32 * 1024**2, ge=1024)
     # Bytes of the episode's transcript as compact UTF-8 JSON (`{"token", "records"}`,
     # ensure_ascii=False), at most MAX_TRANSCRIPT_BYTES. A call is always recorded; when
@@ -314,7 +333,7 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def validate_transcript_room(self):
         if (self.episode_max_transcript_bytes - transcript_reserve_bytes(
-                self.episode_output_cap_bytes) < 128 * 1024):
+                self.episode_output_cap_bytes) < TRANSCRIPT_ROOM_BYTES):
             raise ValueError("episode_max_transcript_bytes must exceed "
                              "transcript_reserve_bytes(episode_output_cap_bytes) by 128 KiB "
                              "(lower episode_output_cap_bytes)")

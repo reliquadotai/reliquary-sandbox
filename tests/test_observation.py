@@ -147,8 +147,9 @@ def test_refused_calls_take_no_position_in_the_turn():
 def test_the_tools_version_is_checked():
     ob.require_tools_version("reliquary-tools/1")
     ob.require_tools_version("reliquary-tools/2")   # an env server's episode (step), rendered as /1
+    ob.require_tools_version("reliquary-tools/3")   # an env spec's functions, text and image blocks
     with pytest.raises(ob.UnsupportedToolsVersion):
-        ob.require_tools_version("reliquary-tools/3")
+        ob.require_tools_version("reliquary-tools/4")
 
 
 def test_the_gateway_agrees_with_the_renderer_on_its_limits_and_version():
@@ -172,7 +173,7 @@ def test_the_module_imports_only_the_standard_library_and_attest():
         elif isinstance(node, ast.ImportFrom):
             imported.add("." * node.level + (node.module or ""))
     assert imported <= {"__future__", "json", "collections.abc", "dataclasses", "typing",
-                        ".attest.canonical"}
+                        ".attest.canonical", ".attest.records"}
 
 
 def test_a_tool_outside_the_offered_set_is_answered_locally():

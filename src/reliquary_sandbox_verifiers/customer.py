@@ -32,8 +32,10 @@ Limits and timeouts come from the declaration through the bridge's own rules (`d
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
+import logging
 import os
 import re
 from types import SimpleNamespace
@@ -56,6 +58,8 @@ from .declaration import (
     prepare_timeout_s,
     task_limits,
 )
+
+_log = logging.getLogger(__name__)
 
 __all__ = ["CUSTOMER_IMAGE_PREFIX", "CustomerVersions", "RUNNER", "approved_images", "sandbox_task",
            "task_from_declaration"]
@@ -249,6 +253,7 @@ def sandbox_task(split: str, index: int) -> SandboxTask:
     """The `episode_envs` factory: task `index` of the customer version named by `split`."""
     try:
         image, tasks = _versions().load(split)
+        control_tools = _versions().control_tools(split)
     except CustomerVersionError as exc:
         raise TaskDeclarationError(str(exc)) from None
     if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(tasks):
@@ -256,9 +261,26 @@ def sandbox_task(split: str, index: int) -> SandboxTask:
     if image is None and tasks[index].get("format") == "openenv":  # an env server, played over its /ws
         from .customer_openenv import task_from_openenv
 
-        return task_from_openenv(tasks[index])
-    if image is None:  # a Harbor version: each task names its image and grades with its own tests
+        task = task_from_openenv(tasks[index])
+    elif image is None:  # a Harbor version: each task names its image and grades with its own tests
         from .customer_harbor import task_from_harbor
 
-        return task_from_harbor(tasks[index])
-    return task_from_declaration(tasks[index], image=image)
+        task = task_from_harbor(tasks[index])
+    else:
+        task = task_from_declaration(tasks[index], image=image)
+    if control_tools is not None:
+        task = dataclasses.replace(task, control_tools=control_tools)
+    return _with_env_spec(task, tasks[index], f"{split}[{index}]")
+
+
+def _with_env_spec(task: SandboxTask, declared: dict, where: str) -> SandboxTask:
+    """`task` with the env spec a reliquary-tools/3 session signs, without the task's control tools; unchanged
+    when it has none (never raises: the client's build bounds and catches its customer input)."""
+    from reliquary_sandbox.env_spec_build import build_env_spec_explained
+
+    built, reason = build_env_spec_explained(declared, tools=task.tools, control_tools=task.control_tools)
+    if built is None:
+        _log.warning("customer task %s has no env spec (reliquary-tools/3 refused): %s", where, reason)
+        return task
+    env_spec, routes = built
+    return dataclasses.replace(task, env_spec=env_spec, function_routes=routes)
