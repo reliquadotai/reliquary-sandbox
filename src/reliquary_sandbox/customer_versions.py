@@ -87,6 +87,14 @@ class CustomerVersions:
         with self._lock:
             if version in self._loaded:
                 return self._loaded[version]
+        image, tasks, control = self._read(version)
+        with self._lock:
+            self._loaded[version] = (image, tasks)
+            self._control[version] = control
+        return image, tasks
+
+    def _read(self, version: str) -> tuple[str | None, list[dict], tuple[str, ...] | None]:
+        """The version's image, declarations and control tools, read and checked (nothing kept)."""
         folder = self._dir(version)
         try:
             record = json.loads((folder / "record.json").read_bytes())
@@ -109,10 +117,7 @@ class CustomerVersions:
         if image is None:
             for declared in tasks:
                 self.task_image(declared)
-        with self._lock:
-            self._loaded[version] = (image, tasks)
-            self._control[version] = control
-        return image, tasks
+        return image, tasks, control
 
     def control_tools(self, version: str) -> tuple[str, ...] | None:
         """The control tools the version's record names (None: it names none, the default applies)."""
@@ -120,39 +125,73 @@ class CustomerVersions:
         with self._lock:
             return self._control[version]
 
-    def images(self) -> list[str]:
-        """The images of every qualified agentic version here (what the machine approves and pulls)."""
-        found = set()
+    def images(self, memo: dict[str, frozenset[str]] | None = None) -> list[str]:
+        """The images of every qualified agentic version here (what the machine approves and pulls).
+
+        With `memo` (sha256 of a record.json -> its version's images), a version already listed is not read
+        again and its declarations are not kept: the record pins tasks.jsonl by sha256. Entries of records no
+        longer here are dropped."""
+        found: set[str] = set()
+        seen: set[str] = set()
         for record_path in sorted(self.root.glob("*/*/*/record.json")):
             try:
-                record = json.loads(record_path.read_bytes())
+                raw = record_path.read_bytes()
+                record = json.loads(raw)
                 if record.get("status") != "qualified" or record.get("kind") != "agentic":
                     continue
                 version = f"{record.get('account')}/{record.get('name')}@{record.get('sha256')}"
-                image, tasks = self.load(version)
-                found.update([image] if image else (i for t in tasks for i in self.task_images(t)))
+                if memo is None:
+                    image, tasks = self.load(version)
+                    found.update([image] if image else (i for t in tasks for i in self.task_images(t)))
+                    continue
+                key = hashlib.sha256(raw).hexdigest()
+                listed = memo.get(key)
+                if listed is None:
+                    image, tasks, _ = self._read(version)
+                    listed = frozenset([image] if image else (i for t in tasks for i in self.task_images(t)))
+                    memo[key] = listed
+                seen.add(key)
+                found.update(listed)
             except (OSError, ValueError, CustomerVersionError):
                 continue
+        if memo is not None:
+            for key in memo.keys() - seen:
+                del memo[key]
         return sorted(found)
 
 
 _IMAGES: dict[str, tuple[float, list[str]]] = {}
 _IMAGES_LOCK = threading.Lock()
+_LISTING_LOCK = threading.Lock()
+"""One listing at a time: callers that find the list stale wait for it, not each parse every version."""
+_VERSION_IMAGES: dict[str, dict[str, frozenset[str]]] = {}
+"""Per root, each listed version's images by record sha256 (held under _LISTING_LOCK)."""
 
 
 def approved_images(root: str | os.PathLike | None, *, clock=time.monotonic) -> list[str]:
     """The images of the qualified agentic versions under `root` (none without one), listed at most every
-    `IMAGES_TTL_S`."""
+    `IMAGES_TTL_S`; a listing reads only the versions it has not seen."""
     if not root:
         return []
     key = str(root)
-    with _IMAGES_LOCK:
-        cached = _IMAGES.get(key)
-        if cached is not None and clock() - cached[0] < IMAGES_TTL_S:
-            return list(cached[1])
-    images = CustomerVersions(root).images()
-    with _IMAGES_LOCK:
-        _IMAGES[key] = (clock(), images)
+
+    def fresh() -> list[str] | None:
+        with _IMAGES_LOCK:
+            cached = _IMAGES.get(key)
+            if cached is not None and clock() - cached[0] < IMAGES_TTL_S:
+                return list(cached[1])
+        return None
+
+    listed = fresh()
+    if listed is not None:
+        return listed
+    with _LISTING_LOCK:
+        listed = fresh()
+        if listed is not None:
+            return listed
+        images = CustomerVersions(root).images(_VERSION_IMAGES.setdefault(key, {}))
+        with _IMAGES_LOCK:
+            _IMAGES[key] = (clock(), images)
     return list(images)
 
 
