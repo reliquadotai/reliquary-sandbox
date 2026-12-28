@@ -394,6 +394,11 @@ class FakeBoxes:
                 elif info.isdir():
                     box["dirs"].add(path)
 
+    def hand_over(self, box_id, path, owner, *, timeout_s=None):
+        box = self._box(box_id)
+        self.helper_calls.append(("hand_over", box_id, {"owner": owner, "timeout_s": timeout_s}))
+        box.setdefault("handed_over", {})[path] = owner
+
     def clear_root(self, box_id, root, *, user=None, timeout_s=None):
         box = self._box(box_id)
         self.helper_calls.append(("clear_root", box_id, {"user": user, "timeout_s": timeout_s}))

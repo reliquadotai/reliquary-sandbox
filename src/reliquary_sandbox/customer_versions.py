@@ -1,7 +1,9 @@
 """The customer env versions a gateway serves: the frozen files of each, written by the subnet's qualification.
 
 `<root>/<account>/<name>/<sha256>/record.json` (the version's record: status, kind, `image_digest`, `prompt_set`
-with the sha256 of `tasks.jsonl`, optional `control_tools`) and `tasks.jsonl` (one task declaration per line). Standard library only: the
+with the sha256 of `tasks.jsonl`, optional `control_tools` and `grading_sha256`), `tasks.jsonl` (one task declaration per
+line) and, when the record names its sha256, `grading.tar.gz` (the package's grading files, kept out of its image:
+staged by the gateway for grading and for the task's tools). Standard library only: the
 service approves the versions' images (`approved_images`) without the verifiers extra; the serving entry is
 `reliquary_sandbox_verifiers.customer`.
 """
@@ -28,6 +30,7 @@ _DIGEST = re.compile(r"[^@\s]+@sha256:[0-9a-f]{64}")
 VERSION = re.compile(r"(?P<account>[A-Za-z0-9][A-Za-z0-9_-]{0,127})/(?P<name>[a-z0-9][a-z0-9-]{0,62})"
                      r"@(?P<sha256>[0-9a-f]{64})")
 MAX_TASKS_BYTES = 256 * 1024 * 1024
+MAX_GRADING_BYTES = 32 * 1024 * 1024
 IMAGES_TTL_S = 60.0
 
 
@@ -44,6 +47,7 @@ class CustomerVersions:
         self._lock = threading.Lock()
         self._loaded: dict[str, tuple[str, list[dict]]] = {}
         self._control: dict[str, tuple[str, ...] | None] = {}
+        self._grading: dict[str, bytes | None] = {}
 
     def _dir(self, version: str) -> Path:
         match = VERSION.fullmatch(version)
@@ -87,14 +91,15 @@ class CustomerVersions:
         with self._lock:
             if version in self._loaded:
                 return self._loaded[version]
-        image, tasks, control = self._read(version)
+        image, tasks, control, grading = self._read(version)
         with self._lock:
             self._loaded[version] = (image, tasks)
             self._control[version] = control
+            self._grading[version] = grading
         return image, tasks
 
-    def _read(self, version: str) -> tuple[str | None, list[dict], tuple[str, ...] | None]:
-        """The version's image, declarations and control tools, read and checked (nothing kept)."""
+    def _read(self, version: str) -> tuple[str | None, list[dict], tuple[str, ...] | None, bytes | None]:
+        """The version's image, declarations, control tools and grading files, read and checked (nothing kept)."""
         folder = self._dir(version)
         try:
             record = json.loads((folder / "record.json").read_bytes())
@@ -117,7 +122,21 @@ class CustomerVersions:
         if image is None:
             for declared in tasks:
                 self.task_image(declared)
-        return image, tasks, control
+        grading = None
+        if record.get("grading_sha256") is not None:
+            try:
+                grading = (folder / "grading.tar.gz").read_bytes()
+            except OSError as exc:
+                raise CustomerVersionError(f"customer version {version}: its grading files are not here: {exc}") from None
+            if len(grading) > MAX_GRADING_BYTES or hashlib.sha256(grading).hexdigest() != record["grading_sha256"]:
+                raise CustomerVersionError(f"customer version {version}: grading.tar.gz is not the qualified one")
+        return image, tasks, control, grading
+
+    def grading(self, version: str) -> bytes | None:
+        """The version's grading files (a gzip tar), None when its package names none."""
+        self.load(version)
+        with self._lock:
+            return self._grading[version]
 
     def control_tools(self, version: str) -> tuple[str, ...] | None:
         """The control tools the version's record names (None: it names none, the default applies)."""
@@ -147,7 +166,7 @@ class CustomerVersions:
                 key = hashlib.sha256(raw).hexdigest()
                 listed = memo.get(key)
                 if listed is None:
-                    image, tasks, _ = self._read(version)
+                    image, tasks, _, _ = self._read(version)
                     listed = frozenset([image] if image else (i for t in tasks for i in self.task_images(t)))
                     memo[key] = listed
                 seen.add(key)
