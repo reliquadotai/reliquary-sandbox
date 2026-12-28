@@ -151,10 +151,12 @@ class LocalRuntime:
     """`run(..., stop_after=True)` stops the box's processes before it returns."""
 
     async def run(self, argv: list[str], env: dict[str, str], *,
-                  stop_after: bool = False) -> ProgramResult:
+                  stop_after: bool = False, as_user: str | None = None) -> ProgramResult:
         """`stop_after`: every process left in the box is stopped (as `stop_processes`) before
         the result is returned; in the command's own exec where the box runtime can, else
-        with a call of its own. If the command raises, the caller stops the box."""
+        with a call of its own. If the command raises, the caller stops the box.
+        `as_user`: a numeric `uid:gid` to run as instead of the box's user (our own staging,
+        never the customer's code before the agent's state is in the box)."""
         timeout_s = self._remaining()
         argv, env = list(argv), self.process_env(env)
 
@@ -162,7 +164,8 @@ class LocalRuntime:
             fused = {"stop_after": True} if stop_after else {}
             result = self.boxes.run_program(self.box_id, argv, timeout_s=timeout_s,
                                             output_limit=self.output_limit, env=env,
-                                            workdir=self.config.workdir, user=self.user,
+                                            workdir=self.config.workdir,
+                                            user=self.user if as_user is None else as_user,
                                             **fused)
             if stop_after and result.stopped is not True and not result.timed_out:
                 self.boxes.stop_processes(self.box_id, timeout_s=self._left())
@@ -225,10 +228,11 @@ class LocalRuntime:
 
         return await self._call(work)
 
-    async def write(self, path: str, data: bytes) -> None:
+    async def write(self, path: str, data: bytes, *, as_user: str | None = None) -> None:
         """Write a file, creating its parents. Inside a restored root, the
         resolved parent must stay inside the restored roots: a restored
-        symlink (kept even when it points outside) is never written through."""
+        symlink (kept even when it points outside) is never written through.
+        `as_user`: as `run`'s."""
         path, data = self._path(path), bytes(data)
         self._remaining()
         parent = posixpath.dirname(path) or "/"
@@ -237,8 +241,24 @@ class LocalRuntime:
         def work() -> None:
             if any(posixpath.normpath(path).startswith(root + "/") for root in self.restored_roots):
                 self._check_stays_inside(parent, "written", left)
-            self.boxes.make_dirs(self.box_id, parent, user=self.user, timeout_s=left())
-            self.boxes.write_file(self.box_id, path, data, user=self.user, timeout_s=left())
+            user = self.user if as_user is None else as_user
+            self.boxes.make_dirs(self.box_id, parent, user=user, timeout_s=left())
+            self.boxes.write_file(self.box_id, path, data, user=user, timeout_s=left())
+
+        await self._call(work)
+
+    async def stage_files(self, tar: bytes, dest: str, *, owner: str | None) -> None:
+        """Our own files (a plain tar the caller rebuilt and vetted) extracted as root into `dest`, then
+        handed over (`hand_over`): owned by `owner` with no access for others, or readable by all with None.
+        Only before the agent's state or code is in the box."""
+        dest, tar = self._path(dest), bytes(tar)
+        self._remaining()
+        left = self._left
+
+        def work() -> None:
+            self.boxes.make_dirs(self.box_id, dest, user="0:0", timeout_s=left())
+            self.boxes.tar_extract(self.box_id, tar, dest, user="0:0", timeout_s=left())
+            self.boxes.hand_over(self.box_id, dest, owner, timeout_s=left())
 
         await self._call(work)
 

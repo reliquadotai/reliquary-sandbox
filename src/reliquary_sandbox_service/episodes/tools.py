@@ -28,6 +28,7 @@ from __future__ import annotations
 import json
 import posixpath
 import re
+import shlex
 import time
 import uuid
 from dataclasses import dataclass
@@ -305,6 +306,49 @@ def _cut(text: str, cap: int) -> tuple[str, bool]:
     return (text, False) if len(data) <= cap else (data[:cap].decode("utf-8", "replace"), True)
 
 
+def _task_tool(boxes: Any, box_id: str, task: SandboxTask, name: str, arguments: Any, *, timeout_s: float,
+               output_cap: int) -> FunctionOutcome:
+    """A tool of the task itself (route `task`): its `tool_command` in the agent's box as `tool_user`, never the
+    box's user nor root, with `tool_env`, killed with its process group at the call's timeout. The answer is the
+    command's last stdout line (`{"ok", "output"}` or `{"ok": false, "kind", "detail"}`); its stderr is dropped.
+    Whatever the tool does wrong is the call's error, never the episode's."""
+    def error(text: str, code: int = 1) -> FunctionOutcome:
+        return FunctionOutcome(text, (), code, False, False)
+
+    if not isinstance(arguments, dict):
+        return error("error: arguments must be an object", 2)
+    if task.tool_command is None or task.tool_user is None:
+        return error(f"error: unknown tool {name!r}", 127)
+    box_user = getattr(boxes, "box_user", lambda _: None)(box_id) or task.user or ""
+    uid = str(box_user).split(":")[0]
+    if not uid.isdigit() or uid in ("0", task.tool_user.split(":")[0]):
+        return error("error: this box's user cannot be kept apart from the task's tools", 126)
+    try:
+        argv = list(task.tool_command(name, arguments))
+    except (TypeError, ValueError) as exc:
+        return error(f"error: {exc}", 2)
+    result = boxes.bash(box_id, uuid.uuid4().hex, " ".join(shlex.quote(word) for word in ["exec", *argv]),
+                        timeout_s=timeout_s, output_limit=2 * output_cap + 65536, env=dict(task.tool_env),
+                        workdir="/", user=task.tool_user)
+    if result.timed_out:
+        return FunctionOutcome(f"error: the tool {name!r} did not finish in time", (), 124, False, True)
+    if result.truncated:
+        return error(f"error: the tool {name!r} wrote more than the output limit")
+    lines = [line for line in result.stdout.decode("utf-8", "replace").splitlines() if line.strip()]
+    try:
+        answer = json.loads(lines[-1]) if lines else None
+    except ValueError:
+        answer = None
+    if not isinstance(answer, dict) or not isinstance(answer.get("ok"), bool):
+        return error(f"error: the tool {name!r} gave no answer")
+    if not answer["ok"]:
+        kind, detail = str(answer.get("kind", ""))[:100], str(answer.get("detail", ""))
+        output, cut = _cut(f"error: {kind}: {detail}", output_cap)
+        return FunctionOutcome(output, (), 1 if kind != "unknown_tool" else 127, cut, False)
+    output, cut = _cut(str(answer.get("output", "")), output_cap)
+    return FunctionOutcome(output, (), 0, cut, False)
+
+
 def run_function(boxes: Any, box_id: str, task: SandboxTask, route: str | None, name: str,
                  arguments: dict[str, Any], *, timeout_s: float, output_cap: int, image_bytes: int,
                  images_max: int, edit_max_bytes: int) -> FunctionOutcome:
@@ -313,6 +357,8 @@ def run_function(boxes: Any, box_id: str, task: SandboxTask, route: str | None, 
         outcome = _exec(boxes, box_id, task, name, arguments, timeout_s=timeout_s, output_cap=output_cap,
                         edit_max_bytes=edit_max_bytes)
         return FunctionOutcome(outcome.output, (), outcome.exit_code, outcome.truncated, outcome.timed_out)
+    if route == "task":
+        return _task_tool(boxes, box_id, task, name, arguments, timeout_s=timeout_s, output_cap=output_cap)
     if route not in ("step", "mcp"):
         return FunctionOutcome(f"error: unknown tool {name!r}", (), 127, False, False)
     if not isinstance(arguments, dict):

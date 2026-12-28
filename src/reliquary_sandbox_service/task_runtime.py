@@ -305,6 +305,9 @@ TAR_CREATE = _framed('cd / && exec @B@ tar -cf - -- "$@"')
 # `-o`: never restore owners. Setuid/setgid bits are stripped by the caller,
 # which only ever hands this a tar it rebuilt itself.
 TAR_EXTRACT = _script('@B@ mkdir -p -- "$1" && cd -- "$1" && exec @B@ tar -xof -')
+# Our own staged files (`hand_over`): to one owner with no access for others, or readable by all.
+HAND_OVER = _script('if [ -n "$2" ]; then @B@ chown -R -- "$2" "$1" && exec @B@ chmod -R u=rwX,go= -- "$1"; '
+                    'else exec @B@ chmod -R u=rwX,go=rX -- "$1"; fi')
 # Remove a restore root before extraction, without following it: exit 3 when
 # the root itself is a symlink (an image/env problem, never written through).
 CLEAR_ROOT = _script('[ -L "$1" ] && exit 3; exec @B@ rm -rf -- "$1"')
@@ -1748,6 +1751,20 @@ class TaskBoxRuntime:
             if b"No space left" in result.stderr:
                 raise OSError(errno.ENOSPC, "No space left on device", dest_root)
             raise OSError(errno.EIO, "tar failed: " + result.stderr[-300:].decode("utf-8", "replace"))
+
+    def hand_over(self, box_id: str, path: str, owner: str | None, *,
+                  timeout_s: float | None = None) -> None:
+        """As root, before anything of the agent runs in the box: the tree at `path` (files we
+        staged) owned by `owner` (numeric `uid:gid`) with no access for anyone else, or, with
+        None, kept root's and readable by all."""
+        if owner is not None and not re.fullmatch(r"\d+:\d+", owner):
+            raise ValueError("uid:gid expected")
+        result = self.exec(box_id, [HELPER, "sh", "-c", HAND_OVER, "hand-over", path, owner or ""],
+                           timeout_s=_bounded(60, timeout_s), output_limit=4096, workdir="/", user="0:0")
+        self._check_helper_result(box_id, result, "Handing over staged files",
+                                  budget=_cut_by_budget(60, timeout_s))
+        if result.exit_code != 0:
+            raise OSError(errno.EIO, "hand-over failed: " + result.stderr[-300:].decode("utf-8", "replace"))
 
     # -- accounting ----------------------------------------------------------
 
