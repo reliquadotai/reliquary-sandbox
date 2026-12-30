@@ -32,6 +32,28 @@ class CathedralError(Exception):
         return self.status is None or self.status in RETRY_STATUSES or self.status >= 500
 
 
+# Cathedral never answers an exec whose command holds an empty argument (measured 2026-12-30: the request
+# hangs until the proxy's 502, about 120 s later, for a sync or a background exec alike). Such a command is
+# sent through a shell that is given every argument behind one `_` and strips it before exec'ing the command.
+NONEMPTY_ARGS = 'n=$#; for a do set -- "$@" "${a#_}"; done; shift "$n"; exec "$@"'
+
+
+def without_empty_args(command: list[str]) -> list[str]:
+    """`command`, or, when one of its arguments is empty, the same command run through NONEMPTY_ARGS by the
+    box's busybox when it is the program (our helper), else by `sh`."""
+    if "" not in command[1:]:
+        return command
+    shell = [command[0], "sh"] if command[0].endswith("/busybox") else ["sh"]
+    return [*shell, "-c", NONEMPTY_ARGS, "rqa", *("_" + arg for arg in command)]
+
+
+def _sendable(body: dict[str, Any]) -> dict[str, Any]:
+    command = body.get("command")
+    if isinstance(command, list) and command and all(isinstance(a, str) for a in command):
+        return {**body, "command": without_empty_args(command)}
+    return body
+
+
 def _error(status: int, body: Any) -> CathedralError:
     code, message = "http_error", str(body)[:300]
     if isinstance(body, dict):
@@ -171,11 +193,11 @@ class CathedralClient:
     def exec(self, sandbox_id: str, body: dict[str, Any]) -> dict[str, Any]:
         """Sync exec (at most 45 s). Keyed, so a retry returns the first result."""
         wait = float(body.get("timeout_seconds") or 45)
-        return self.request("POST", f"/v1/sandboxes/{sandbox_id}/exec", body, idempotent=True,
+        return self.request("POST", f"/v1/sandboxes/{sandbox_id}/exec", _sendable(body), idempotent=True,
                             timeout_s=wait + 30)
 
     def start_exec(self, sandbox_id: str, body: dict[str, Any]) -> dict[str, Any]:
-        return self.request("POST", f"/v1/sandboxes/{sandbox_id}/execs", body, idempotent=True)
+        return self.request("POST", f"/v1/sandboxes/{sandbox_id}/execs", _sendable(body), idempotent=True)
 
     def get_exec(self, sandbox_id: str, exec_id: str, wait_s: float = 0) -> dict[str, Any]:
         params = {"wait": int(min(25, max(0, wait_s)))} if wait_s >= 1 else None
