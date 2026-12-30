@@ -186,6 +186,8 @@ B=@B@; q=$($B cat "/dev/shm/.rq-x.$1.p" 2>/dev/null)
 # CLEAR_ROOT then TAR_EXTRACT ($1 root, $2 extraction directory); rm failing exits 4.
 RESTORE_ROOT = _script('[ -L "$1" ] && exit 3; @B@ rm -rf -- "$1" || exit 4; '
                        '@B@ mkdir -p -- "$2" && cd -- "$2" && exec @B@ tar -xof -')
+_STOPPED = re.compile(r"\bcontainer [0-9a-f]+ is not running\b")
+"""Cathedral's answer to an exec in a room whose container has stopped."""
 _END = re.compile(r"\nRQX-ERR ([A-Za-z0-9+/=]*)\nRQX-END (-?\d+) (\d+) (\d+)(?: (\d+))?\n?\Z")
 
 
@@ -670,6 +672,11 @@ class CathedralBoxRuntime(TaskBoxRuntime):
             if timed_out:
                 data = _b64(out.split("\nRQX-ERR ", 1)[0])
                 return ExecResult(data[:output_limit], b"", -1, True, len(data) > output_limit)
+            if not out and _STOPPED.search(reply.get("stderr") or ""):
+                # The room runs but its container does not: PID 1 (the image's ENTRYPOINT, given
+                # `sleep infinity`) exited. Every later exec fails the same way.
+                raise self.classify_failure(box_id, "Box execution failed: the box's container stopped "
+                                                    "(its entrypoint exited)")
             raise self.classify_failure(box_id, "Box execution failed: the output was lost")
         stdout, stderr = _b64(out[:found.start()]), _b64(found.group(1))
         self._cpu_seen(box_id, int(found.group(3)), int(found.group(4)))
