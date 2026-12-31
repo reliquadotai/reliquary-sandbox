@@ -77,6 +77,10 @@ RUNNER = ("python", "-I", "-m", "reliquary.customer_env.episode")
 MAX_RESULT_BYTES = 1024 * 1024
 GRADING_DIR = "/opt/reliquary/grading"
 GRADING_DIR_ENV = "RELIQUARY_GRADING_DIR"
+AGENT_USER = "65534:65534"
+"""The agent's user: the one reliquary-envhub sets in every customer image (`USER 65534:65534`). Named, not left
+to the image: Cathedral runs a box as root whatever the image says, and a task tool then refuses to run (its
+files would be the agent's to change)."""
 GRADER_USER = "65533:65533"
 """The uid a task's own tools run as in the agent's box: not the agent's (the image's 65534), not root."""
 MAX_GRADING_FILES = 64
@@ -302,7 +306,8 @@ def task_from_declaration(declared: dict, *, image: str, defaults: BridgeDefault
         return _grade(result)
 
     return SandboxTask(image=image, workdir=workdir, tools=tuple(tools), prepare=prepare, extract=extract,
-                       grade=grade, env=dict(env), max_state_bytes=max_state_bytes, prepare_timeout_s=setup_s,
+                       grade=grade, env=dict(env), user=AGENT_USER, max_state_bytes=max_state_bytes,
+                       prepare_timeout_s=setup_s,
                        grading_timeout_s=scoring_s, limits=limits,
                        content_sha256=hashlib.sha256(f"{image}|{declared['content_sha256']}".encode()).hexdigest(),
                        **({"tool_command": _tool_command(key), "tool_user": GRADER_USER,

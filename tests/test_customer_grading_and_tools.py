@@ -2,6 +2,7 @@
 the agent's box as the grader uid (docs 2026-12-28 in reliquary-envhub). FakeBoxes, no Docker."""
 
 import base64
+import dataclasses
 import hashlib
 import io
 import json
@@ -194,13 +195,23 @@ def test_a_long_answer_is_cut_and_bad_arguments_never_reach_the_box():
     assert len(episode.boxes.tool_calls) == 1
 
 
-@pytest.mark.parametrize("user", ["0:0", "65533:65533", None])
+@pytest.mark.parametrize("user", ["0:0", "65533:65533"])
 def test_a_box_whose_user_is_root_or_the_grader_runs_no_tool(user):
     episode = ToolEpisode()
     episode.open()
     episode.boxes.users["s-1"] = user
     outcome = episode.call()
     assert outcome.exit_code == 126 and episode.boxes.tool_calls == []
+
+
+def test_a_box_whose_user_is_unknown_runs_no_tool_unless_the_task_names_one():
+    episode = ToolEpisode()
+    episode.open()
+    episode.boxes.users["s-1"] = None
+    assert episode.task.user == customer.AGENT_USER       # named: the box runs as it
+    assert episode.call().exit_code == 0 and len(episode.boxes.tool_calls) == 1
+    episode.task = dataclasses.replace(episode.task, user=None)
+    assert episode.call().exit_code == 126 and len(episode.boxes.tool_calls) == 1
 
 
 def test_a_task_without_tools_has_no_tool_route():
@@ -222,6 +233,17 @@ def test_the_factory_serves_the_grading_files_and_offers_the_tools(tmp_path, mon
     assert task.env_spec["functions"][2]["parameters"] == TOOL["parameters"]
     assert task.tool_user == customer.GRADER_USER
     assert CustomerVersions(tmp_path).grading(VERSION) == graded
+
+
+def test_the_agent_runs_as_the_images_user_even_where_the_host_ignores_it(tmp_path, monkeypatch):
+    # Cathedral runs a box as root whatever the image's USER: a task tool beside a root agent refuses to run.
+    graded = bundle()
+    folder = write_version(tmp_path, [declared(tools=[TOOL])], grading_sha256=hashlib.sha256(graded).hexdigest())
+    (folder / "grading.tar.gz").write_bytes(graded)
+    monkeypatch.setenv("RELIQUARY_SANDBOX_EPISODE_CUSTOMER_DIR", str(tmp_path))
+    task = customer.sandbox_task(VERSION, 0)
+    assert task.user == customer.AGENT_USER == "65534:65534"
+    assert task.user.split(":")[0] not in ("0", task.tool_user.split(":")[0])
 
 
 @pytest.mark.parametrize("damage, message", [("missing", "not here"), ("changed", "not the qualified one")])
