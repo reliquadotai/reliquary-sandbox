@@ -355,6 +355,20 @@ def test_lost_output_is_the_box_on_a_live_room_and_ours_on_a_dead_one(setup):
         runtime.exec(box, ["true"], timeout_s=5, output_limit=100)
 
 
+def test_a_stopped_container_is_named_not_read_as_lost_output(setup):
+    """A room whose PID 1 exited (an image ENTRYPOINT that does not stay up) still runs; Cathedral answers each exec
+    with the daemon's error and no stdout."""
+    api, runtime, _, spec = setup
+    box = _box(runtime, spec)
+    stopped = {"stdout": "", "exit_code": 1, "timed_out": False,
+               "stderr": "Error response from daemon: container 896c3f357f6a is not running\n"}
+    api.exec = lambda sid, body: dict(stopped)
+    with pytest.raises(BoxFault, match="container stopped"):
+        runtime.exec(box, ["true"], timeout_s=5, output_limit=100)
+    with pytest.raises(BoxFault, match="container stopped"):
+        runtime.exec(box, ["true"], timeout_s=60, output_limit=100)   # the detached path too
+
+
 def test_create_takes_a_pooled_fork_and_relabels_it(setup):
     api, runtime, pool, spec = setup
     pooled = api.create({"labels": {"rq-ns": "ns1", "rq-pool": "1"}})["id"]
